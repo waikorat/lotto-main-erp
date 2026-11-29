@@ -736,7 +736,7 @@ def generate_bill_no(c, lotto_name, draw_date, t_type, t_id):
 
 # ============================================================ ยอดขายเรียลไทม์ (แอดมิน) + เจาะลึกตามสายงาน
 
-BUILD = "2026-11-28.5"      # หมายเลขรุ่นของ common.py (แสดงในหน้ายอดขายสดและ log ตอนสตาร์ต)
+BUILD = "2026-11-29.1"      # หมายเลขรุ่นของ common.py (แสดงในหน้ายอดขายสดและ log ตอนสตาร์ต)
 
 _SALES_COLS = "COALESCE(SUM(amount),0), COALESCE(SUM(discount),0), COALESCE(SUM(net),0), COUNT(DISTINCT bill_no), COUNT(*)"
 
@@ -3371,6 +3371,22 @@ _DEALER_HTML = """
     <span class="pl">น้ำเงิน = ยังมีกำไร</span> · <span class="ls">แดง = เสี่ยงขาดทุน</span> · เลขจ่ายครึ่งคิดครึ่งอัตราแล้ว</div>
 
   {% if can_edit %}
+  <form method="POST" action="{{ keyin_action }}" class="card shadow-sm p-3 mb-3 border-warning">
+    {% for k, v in hidden.items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}<input type="hidden" name="c" value="{{ cur }}">
+    <h5 class="fw-bold">⚡ คีย์โพยให้ลูกค้า (งวดที่เลือกด้านบน)</h5>
+    <div class="row g-2">
+      <div class="col-md-3"><label class="form-label small fw-bold mb-0">ลูกค้า</label>
+        <select name="customer_id" class="form-select" required><option value="">— เลือกลูกค้า —</option>{% for u in customers %}<option value="{{ u.id }}">{{ u.name }}</option>{% endfor %}</select></div>
+      <div class="col-md-9"><label class="form-label small fw-bold mb-0">โพย (เลข=บน*ล่าง · คั่นด้วย , หรือขึ้นบรรทัดใหม่ · เช่น <code>14,41=10*10</code> / <code>123=50</code> / <code>456=0*50</code>)</label>
+        <textarea name="quick_text" id="quickText" rows="3" class="form-control" style="font-family:monospace" placeholder="14,41=10*10&#10;123=100&#10;456=0*50"></textarea></div>
+    </div>
+    <div class="d-flex flex-wrap gap-2 mt-2 align-items-center">
+      <button name="op" value="bill" class="btn btn-warning fw-bold" onclick="return confirm('ออกบิลทันที?')">🧾 ออกบิลทันที</button>
+      <button name="op" value="draft" class="btn btn-outline-secondary">➕ เพิ่มเป็นโพยร่าง (ไปออกบิลทีหลัง)</button>
+      <span class="small text-muted">ตรวจเลขอั้น/จ่ายครึ่ง/เพดานรับรายเลข/เครดิต/เวลาปิดรับเหมือนหน้าบันทึกโพย · {% if not customers %}ยังไม่มีลูกค้า — เพิ่มที่เมนูจัดการลูกค้าก่อน{% endif %}</span>
+    </div>
+    {{ import_html|safe }}
+  </form>
   <form method="GET" action="{{ page }}" class="card shadow-sm p-3 mb-3 border-primary" id="planForm">
     {% for k, v in hidden.items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
     <input type="hidden" name="c" value="{{ cur }}"><input type="hidden" name="preview" value="1">
@@ -3493,11 +3509,11 @@ def render_dealer(c, me, page, hidden, qs, q, urls):
         base["note"] = ("ยังไม่มีผู้ใช้ที่ได้รับสิทธิ์เจ้ามือรายย่อย — แอดมินเปิดสิทธิ์ได้ที่แผง ⚙️ ด้านบน" if is_admin else
                         "บัญชีของคุณยังไม่ได้รับสิทธิ์เจ้ามือรายย่อย กรุณาติดต่อแอดมิน")
         return _Jinja(_DEALER_HTML, autoescape=True).render(**base, table=lambda r: "", plan=_d_default_plan(), chart=[], sort="num", show_all=False,
-                                                            preview=False, summary_url="", plan_action="", fwd_action="", slider_max=0, slider_step=1000, send_saved=0, send_action="", blocks=[], caps=[], block_action="")
+                                                            preview=False, summary_url="", plan_action="", fwd_action="", slider_max=0, slider_step=1000, send_saved=0, send_action="", blocks=[], caps=[], block_action="", customers=[], keyin_action="", import_html="")
     if not camp:
         base["note"] = "ยังไม่มีงวดหวย"
         return _Jinja(_DEALER_HTML, autoescape=True).render(**base, table=lambda r: "", plan=_d_default_plan(), chart=[], sort="num", show_all=False,
-                                                            preview=False, summary_url="", plan_action="", fwd_action="", slider_max=0, slider_step=1000, send_saved=0, send_action="", blocks=[], caps=[], block_action="")
+                                                            preview=False, summary_url="", plan_action="", fwd_action="", slider_max=0, slider_step=1000, send_saved=0, send_action="", blocks=[], caps=[], block_action="", customers=[], keyin_action="", import_html="")
     plan = dealer_plan_load(c, dealer, camp)
     st = dealer_state(c, dealer, camp, cur)
     send_saved = dealer_compute(st, plan)["tot"]["send"]
@@ -3522,7 +3538,7 @@ def render_dealer(c, me, page, hidden, qs, q, urls):
     slider_max = int(max(100000, est) // step * step)
     return _Jinja(_DEALER_HTML, autoescape=True).render(
         **{**base, "data": data, "can_edit": dealer["id"] == me["id"], "plan": plan, "preview": preview, "sort": sort, "show_all": show_all, "table": table,
-           "chart": [{"num": x["num"], "amt": x["amt"], "pct": round(x["amt"] / mx * 100)} for x in top15], "plan_action": urls["plan"], "fwd_action": urls["forward"], "send_action": urls.get("send", ""), "block_action": urls.get("block", ""), "blocks": dealer_blocks_list(c, dealer, camp), "caps": dealer_caps_list(c, dealer, camp),
+           "chart": [{"num": x["num"], "amt": x["amt"], "pct": round(x["amt"] / mx * 100)} for x in top15], "plan_action": urls["plan"], "fwd_action": urls["forward"], "send_action": urls.get("send", ""), "block_action": urls.get("block", ""), "keyin_action": urls.get("keyin", ""), "customers": dealer_customers(c, dealer), "import_html": import_widget(urls.get("import", "/import-extract")), "blocks": dealer_blocks_list(c, dealer, camp), "caps": dealer_caps_list(c, dealer, camp),
            "summary_url": f"{urls['summary']}?c={quote(cur)}&d={quote(dealer['username'])}{qs}", "slider_max": slider_max, "slider_step": step, "send_saved": send_saved})
 
 
@@ -3911,6 +3927,68 @@ async function impGo(){
 
 def import_widget(url):
     return _IMPORT_JS.replace("__URL__", url)
+
+
+def dealer_keyin(c, me, form):
+    """คีย์โพยให้ลูกค้าของเจ้ามือจากหน้าเจ้ามือ: op=draft (เข้าโพยร่าง) | bill (ออกบิลทันที) — ตรวจเลขอั้น/เพดาน/เครดิต/เวลาปิดรับเหมือนหน้าบันทึกโพย"""
+    if not is_dealer(c, me["id"]):
+        return False, "บัญชีนี้ไม่มีสิทธิ์เจ้ามือรายย่อย"
+    camp, _cur, _o = _d_campaign(c, str(form.get("c", "")))
+    if not camp:
+        return False, "ไม่พบงวด"
+    ok, reason = campaign_open(camp)
+    if not ok:
+        return False, reason
+    cid = str(form.get("customer_id", "")).strip()
+    if not cid.isdigit():
+        return False, "กรุณาเลือกลูกค้า"
+    c.execute("SELECT id, name FROM Customers WHERE id=%s AND owner_username=%s", (int(cid), me["username"]))
+    cust = c.fetchone()
+    if not cust:
+        return False, "ไม่พบลูกค้ารายนี้ในสายของคุณ"
+    entries, errors = parse_quick(str(form.get("quick_text", ""))[:200000])
+    if not entries:
+        return False, " | ".join(errors[:5]) or "ไม่พบรายการที่อ่านได้ (รูปแบบ: เลข=บน*ล่าง เช่น 14,41=10*10)"
+    if len(entries) > 2000:
+        return False, "คีย์ได้ครั้งละไม่เกิน 2,000 รายการ"
+    rates, _src = get_rates(c, str(cust[0]), camp["lotto_name"])
+    if not rates:
+        return False, "ไม่พบเรตของลูกค้ารายนี้"
+    blocked = get_blocked_map_for(c, me["username"], camp["lotto_name"], camp["draw_date"])
+    rows, rejected, invalid = make_draft_rows(rates, blocked, entries, me["username"], "Customer", cust[0], camp, 1_000_000)
+    warn = ""
+    if rejected:
+        warn += " · เลขปิดรับไม่ได้บันทึก: " + ", ".join(dict.fromkeys(rejected))[:120]
+    if invalid:
+        warn += " · เลขไม่ถูกต้อง: " + ", ".join(dict.fromkeys(invalid))[:60]
+    if errors:
+        warn += " · " + errors[0][:80]
+    if not rows:
+        return False, "ไม่มีรายการที่บันทึกได้" + warn
+    total_net = round(sum(r[8] for r in rows), 2)
+    if str(form.get("op", "draft")) != "bill":
+        c.executemany("INSERT INTO TempDraft (username, customer_id, customer_type, num, amt_teng, type, payout_rate, discount, net, status, lotto_name, draw_date) "
+                      "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", rows)
+        return True, f"เพิ่มลงโพยร่างของ {cust[1]} แล้ว {len(rows)} รายการ (สุทธิ {total_net:,.2f}) — ไปออกบิลที่หน้าบันทึกโพย" + warn
+    over = dealer_cap_check(c, me["username"], camp["lotto_name"], camp["draw_date"], [(None, r[3], r[5], r[4]) for r in rows])
+    if over:
+        return False, "เกินเพดานรับรายเลข ไม่ได้ออกบิล: " + " | ".join(over)[:300]
+    bill_no = generate_bill_no(c, camp["lotto_name"], camp["draw_date"], "Customer", cust[0])
+    acct = credit_account(c, "Customer", cust[0], me)
+    if acct:
+        ok_c, why = credit_charge(c, acct, total_net, bill_no, me["username"])
+        if not ok_c:
+            return False, why
+    ts = get_thai_time().strftime("%d/%m/%Y %H:%M:%S")
+    c.executemany("INSERT INTO Transactions (draw_date, timestamp, username, customer_id, customer_name, customer_type, bill_no, num, type, amount, status, discount, net, payout_rate, lotto_name) "
+                  "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                  [(camp["draw_date"], ts, me["username"], cust[0], cust[1], "Customer", bill_no, r[3], r[5], r[4], r[9], r[7], r[8], r[6], camp["lotto_name"]) for r in rows])
+    return True, f"ออกบิล {bill_no} ให้ {cust[1]} แล้ว {len(rows)} รายการ ยอดสุทธิ {total_net:,.2f} บาท" + warn
+
+
+def dealer_customers(c, dealer):
+    c.execute("SELECT id, name FROM Customers WHERE owner_username=%s ORDER BY name LIMIT 500", (dealer["username"],))
+    return [{"id": r[0], "name": r[1]} for r in c.fetchall()]
 
 
 def dealer_cap_check(c, seller, lotto_name, draw_date, drafts):
