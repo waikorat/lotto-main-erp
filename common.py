@@ -736,7 +736,7 @@ def generate_bill_no(c, lotto_name, draw_date, t_type, t_id):
 
 # ============================================================ ยอดขายเรียลไทม์ (แอดมิน) + เจาะลึกตามสายงาน
 
-BUILD = "2026-11-29.1"      # หมายเลขรุ่นของ common.py (แสดงในหน้ายอดขายสดและ log ตอนสตาร์ต)
+BUILD = "2026-11-30.2"      # หมายเลขรุ่นของ common.py (แสดงในหน้ายอดขายสดและ log ตอนสตาร์ต)
 
 _SALES_COLS = "COALESCE(SUM(amount),0), COALESCE(SUM(discount),0), COALESCE(SUM(net),0), COUNT(DISTINCT bill_no), COUNT(*)"
 
@@ -3370,6 +3370,23 @@ _DEALER_HTML = """
   <div class="small text-muted mb-2">คำนวณจาก: ยอดสุทธิที่เก็บจากลูกค้า − ต้นทุนส่วนที่ตีออก (หักส่วนลดที่ได้จากบริษัท {{ "{:,.2f}".format(T.fwd_disc) }}) − ยอดจ่ายที่เจ้ามือต้องแบกถ้าเลขนั้นออก  ·
     <span class="pl">น้ำเงิน = ยังมีกำไร</span> · <span class="ls">แดง = เสี่ยงขาดทุน</span> · เลขจ่ายครึ่งคิดครึ่งอัตราแล้ว</div>
 
+  <div class="card shadow-sm mb-3" id="soldTables"><div class="card-header fw-bold d-flex flex-wrap gap-2 align-items-center">📋 ตารางสรุปยอดซื้อรายเลข (ตรวจสอบความถูกต้อง)
+      <span class="ms-auto small fw-normal">เรียง: <a href="?{{ sold_qs }}&sort=num">เลข</a> · <a href="?{{ sold_qs }}&sort=amt">ยอดมาก→น้อย</a></span>
+      <button type="button" class="btn btn-sm btn-outline-dark" onclick="window.print()">🖨️ พิมพ์</button></div>
+    <div class="card-body"><div class="row g-3">
+    {% for t in sold_tables %}
+      <div class="col-6 col-lg-4 col-xl-2"><div class="border rounded">
+        <div class="bg-light p-1 px-2 fw-bold small d-flex justify-content-between"><span>{{ t.type }}</span><span>{{ t.rows|length }} เลข</span></div>
+        <div style="max-height:360px;overflow:auto"><table class="table table-sm table-striped mb-0 small">
+          <thead><tr><th>เลข</th><th class="text-end">ยอดซื้อ</th><th class="text-end">ส่งแล้ว</th></tr></thead><tbody>
+          {% for r in t.rows %}<tr><td class="fw-bold">{{ r.num }}</td><td class="text-end">{{ "{:,.0f}".format(r.amt) if r.amt == r.amt|int else "{:,.2f}".format(r.amt) }}</td>
+            <td class="text-end text-muted">{{ "{:,.0f}".format(r.fwd) if r.fwd else '' }}</td></tr>
+          {% else %}<tr><td colspan="3" class="text-center text-muted">ไม่มียอด</td></tr>{% endfor %}</tbody>
+          <tfoot><tr class="fw-bold"><td>รวม</td><td class="text-end">{{ "{:,.2f}".format(t.total) }}</td><td class="text-end">{{ "{:,.0f}".format(t.fwd) if t.fwd else '' }}</td></tr></tfoot></table></div>
+      </div></div>
+    {% endfor %}
+    </div>
+    <div class="small text-muted mt-2">ยอดซื้อ = ยอดที่ลูกค้าซื้อก่อนหักส่วนลด · รวมทุกประเภท {{ "{:,.2f}".format(sold_grand) }} บาท (ต้องตรงกับ "ยอดซื้อจากลูกค้า" ด้านบน)</div></div></div>
   {% if can_edit %}
   <form method="POST" action="{{ keyin_action }}" class="card shadow-sm p-3 mb-3 border-warning">
     {% for k, v in hidden.items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}<input type="hidden" name="c" value="{{ cur }}">
@@ -3468,9 +3485,10 @@ _DEALER_HTML = """
   {% endif %}
 
   <div class="row g-3">
-    <div class="col-lg-7"><h6 class="fw-bold">ฝั่งบน (3 ตัวตรง/โต๊ด · 2 ตัวบน · วิ่งบน) — เรียงตามเลขที่ออก 000–999</h6>
+    <div class="col-lg-7"><h6 class="fw-bold">ฝั่งบน (3 ตัวตรง/โต๊ด · 2 ตัวบน · วิ่งบน) — วิเคราะห์ "ถ้าออกเลขนี้" 000–999</h6>
+      <div class="alert alert-secondary py-1 px-2 small mb-1">ตารางนี้ไม่ใช่รายการที่ลูกค้าซื้อ แต่คือ <b>เลขที่อาจออกรางวัล</b> แต่ละเลข พร้อมยอดซื้อที่จะถูกรางวัล <u>ถ้าเลขนี้ออก</u> (รวม 3ตัวตรง/โต๊ด, 2ตัวบน และเลขวิ่งที่อยู่ในเลขนั้น เช่น ซื้อวิ่งบน 0 จะไปอยู่ในทุกเลขที่มีหลัก 0) · ดูรายการที่ซื้อจริงในตาราง 📋 ยอดซื้อรายเลข ด้านบน · ตารางแสดงเฉพาะเลขที่มียอด</div>
       {{ table(data.tops)|safe }}</div>
-    <div class="col-lg-5"><h6 class="fw-bold">ฝั่งล่าง (2 ตัวล่าง · วิ่งล่าง) — 00–99</h6>{{ table(data.bots)|safe }}
+    <div class="col-lg-5"><h6 class="fw-bold">ฝั่งล่าง (2 ตัวล่าง · วิ่งล่าง) — "ถ้าออกเลขนี้" 00–99</h6>{{ table(data.bots)|safe }}
       <h6 class="fw-bold mt-3">📊 เลขยอดซื้อสูงสุด 15 อันดับ (ฝั่งบน)</h6>
       {% for x in chart %}<div class="d-flex align-items-center gap-2 small mb-1"><span style="width:38px"><b>{{ x.num }}</b></span>
         <div class="barwrap flex-grow-1"><div class="bar" style="width:{{ x.pct }}%"></div></div><span style="width:90px" class="text-end">{{ "{:,.0f}".format(x.amt) }}</span></div>
@@ -3481,7 +3499,7 @@ _DEALER_HTML = """
 """
 
 _D_TABLE = """<div class="table-responsive" style="max-height:560px;overflow:auto"><table class="table table-sm table-bordered text-center align-middle mb-1" style="font-size:.85rem">
-<thead class="table-dark sticky-top"><tr><th>เลข</th><th>ยอดซื้อ</th><th>เก็บเอง</th><th>ตีออก</th><th>จ่ายถ้าออก</th><th>กำไร/ขาดทุน</th></tr></thead><tbody>
+<thead class="table-dark sticky-top"><tr><th>เลขที่อาจออก</th><th>ยอดซื้อที่ถูกรางวัล</th><th>เก็บเอง</th><th>ตีออก</th><th>จ่ายถ้าออก</th><th>กำไร/ขาดทุน</th></tr></thead><tbody>
 {% for x in rows %}<tr><td><b>{{ x.num }}</b></td><td>{{ "{:,.0f}".format(x.amt) }}</td><td>{{ "{:,.0f}".format(x.kept) }}</td><td>{{ "{:,.0f}".format(x.fwd) }}</td>
 <td>{{ "{:,.0f}".format(x.exp) }}</td><td class="{{ 'pl' if x.profit >= 0 else 'ls' }}">{{ "{:,.0f}".format(x.profit) }}</td></tr>
 {% else %}<tr><td colspan="6" class="text-muted">ไม่มีข้อมูล</td></tr>{% endfor %}</tbody></table></div>
@@ -3509,11 +3527,11 @@ def render_dealer(c, me, page, hidden, qs, q, urls):
         base["note"] = ("ยังไม่มีผู้ใช้ที่ได้รับสิทธิ์เจ้ามือรายย่อย — แอดมินเปิดสิทธิ์ได้ที่แผง ⚙️ ด้านบน" if is_admin else
                         "บัญชีของคุณยังไม่ได้รับสิทธิ์เจ้ามือรายย่อย กรุณาติดต่อแอดมิน")
         return _Jinja(_DEALER_HTML, autoescape=True).render(**base, table=lambda r: "", plan=_d_default_plan(), chart=[], sort="num", show_all=False,
-                                                            preview=False, summary_url="", plan_action="", fwd_action="", slider_max=0, slider_step=1000, send_saved=0, send_action="", blocks=[], caps=[], block_action="", customers=[], keyin_action="", import_html="")
+                                                            preview=False, summary_url="", plan_action="", fwd_action="", slider_max=0, slider_step=1000, send_saved=0, send_action="", blocks=[], caps=[], block_action="", customers=[], keyin_action="", import_html="", sold_tables=[], sold_grand=0, sold_qs="")
     if not camp:
         base["note"] = "ยังไม่มีงวดหวย"
         return _Jinja(_DEALER_HTML, autoescape=True).render(**base, table=lambda r: "", plan=_d_default_plan(), chart=[], sort="num", show_all=False,
-                                                            preview=False, summary_url="", plan_action="", fwd_action="", slider_max=0, slider_step=1000, send_saved=0, send_action="", blocks=[], caps=[], block_action="", customers=[], keyin_action="", import_html="")
+                                                            preview=False, summary_url="", plan_action="", fwd_action="", slider_max=0, slider_step=1000, send_saved=0, send_action="", blocks=[], caps=[], block_action="", customers=[], keyin_action="", import_html="", sold_tables=[], sold_grand=0, sold_qs="")
     plan = dealer_plan_load(c, dealer, camp)
     st = dealer_state(c, dealer, camp, cur)
     send_saved = dealer_compute(st, plan)["tot"]["send"]
@@ -3531,6 +3549,11 @@ def render_dealer(c, me, page, hidden, qs, q, urls):
     def table(rows):
         rs = sorted(rows, key=keyf)
         return tbl.render(rows=rs if show_all else rs[:LIM], more=(not show_all and len(rs) > LIM), total=len(rs))
+    sold_tables = []
+    for t in _D_TYPES:
+        rs = [{"num": n, "amt": v["amt"], "fwd": st["fwd"].get((n, t), {}).get("amt", 0.0)} for (n, tt), v in st["sold"].items() if tt == t and v["amt"] > 0]
+        rs.sort(key=(lambda r: (-r["amt"], r["num"])) if sort == "amt" else (lambda r: r["num"]))
+        sold_tables.append({"type": t, "rows": rs, "total": sum(r["amt"] for r in rs), "fwd": sum(r["fwd"] for r in rs)})
     top15 = sorted(data["tops"], key=lambda x: -x["amt"])[:15]
     mx = max((x["amt"] for x in top15), default=0) or 1
     est = max(data["tot"]["sales"], 1)
@@ -3538,7 +3561,7 @@ def render_dealer(c, me, page, hidden, qs, q, urls):
     slider_max = int(max(100000, est) // step * step)
     return _Jinja(_DEALER_HTML, autoescape=True).render(
         **{**base, "data": data, "can_edit": dealer["id"] == me["id"], "plan": plan, "preview": preview, "sort": sort, "show_all": show_all, "table": table,
-           "chart": [{"num": x["num"], "amt": x["amt"], "pct": round(x["amt"] / mx * 100)} for x in top15], "plan_action": urls["plan"], "fwd_action": urls["forward"], "send_action": urls.get("send", ""), "block_action": urls.get("block", ""), "keyin_action": urls.get("keyin", ""), "customers": dealer_customers(c, dealer), "import_html": import_widget(urls.get("import", "/import-extract")), "blocks": dealer_blocks_list(c, dealer, camp), "caps": dealer_caps_list(c, dealer, camp),
+           "chart": [{"num": x["num"], "amt": x["amt"], "pct": round(x["amt"] / mx * 100)} for x in top15], "plan_action": urls["plan"], "fwd_action": urls["forward"], "send_action": urls.get("send", ""), "block_action": urls.get("block", ""), "keyin_action": urls.get("keyin", ""), "sold_tables": sold_tables, "sold_grand": sum(t["total"] for t in sold_tables), "sold_qs": "c=" + quote(cur) + "&d=" + quote(dealer["username"]) + qs, "customers": dealer_customers(c, dealer), "import_html": import_widget(urls.get("import", "/import-extract")), "blocks": dealer_blocks_list(c, dealer, camp), "caps": dealer_caps_list(c, dealer, camp),
            "summary_url": f"{urls['summary']}?c={quote(cur)}&d={quote(dealer['username'])}{qs}", "slider_max": slider_max, "slider_step": step, "send_saved": send_saved})
 
 
