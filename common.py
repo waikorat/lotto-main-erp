@@ -737,7 +737,7 @@ def generate_bill_no(c, lotto_name, draw_date, t_type, t_id):
 
 # ============================================================ ยอดขายเรียลไทม์ (แอดมิน) + เจาะลึกตามสายงาน
 
-BUILD = "2026-12-01.1"      # หมายเลขรุ่นของ common.py (แสดงในหน้ายอดขายสดและ log ตอนสตาร์ต)
+BUILD = "2026-12-01.2"      # หมายเลขรุ่นของ common.py (แสดงในหน้ายอดขายสดและ log ตอนสตาร์ต)
 
 _SALES_COLS = "COALESCE(SUM(amount),0), COALESCE(SUM(discount),0), COALESCE(SUM(net),0), COUNT(DISTINCT bill_no), COUNT(*)"
 
@@ -1013,6 +1013,10 @@ MIGRATIONS = [
     "amount NUMERIC(14,2), scope TEXT, lotto_name TEXT, draw_date TEXT, note TEXT, credit_added NUMERIC(14,2) DEFAULT 0, "
     "by_user TEXT, created_at TEXT, voided BOOLEAN DEFAULT FALSE)",
     "CREATE INDEX IF NOT EXISTS idx_payments_seller ON Payments (seller)",
+    "ALTER TABLE Payments ADD COLUMN IF NOT EXISTS method TEXT",
+    "ALTER TABLE Payments ADD COLUMN IF NOT EXISTS voided_by TEXT",
+    "ALTER TABLE Payments ADD COLUMN IF NOT EXISTS voided_at TEXT",
+    "ALTER TABLE Payments ADD COLUMN IF NOT EXISTS void_note TEXT",
     "ALTER TABLE Users ADD COLUMN IF NOT EXISTS dealer_enabled BOOLEAN DEFAULT FALSE",
     "CREATE TABLE IF NOT EXISTS DealerPlans (id SERIAL PRIMARY KEY, dealer TEXT, lotto_name TEXT, draw_date TEXT, plan TEXT, updated_at TEXT)",
     "CREATE UNIQUE INDEX IF NOT EXISTS ux_dealerplans ON DealerPlans (dealer, lotto_name, draw_date)",
@@ -2545,9 +2549,9 @@ def _apply_payments(draws, pays):
 
 def _load_payments(c, seller):
     c.execute("SELECT id, buyer_type, buyer_id, direction, amount, scope, COALESCE(lotto_name,''), COALESCE(draw_date,''), note, "
-              "COALESCE(credit_added,0), by_user, created_at FROM Payments WHERE seller=%s AND NOT COALESCE(voided,FALSE) ORDER BY id", (seller,))
+              "COALESCE(credit_added,0), by_user, created_at, COALESCE(method,'') FROM Payments WHERE seller=%s AND NOT COALESCE(voided,FALSE) ORDER BY id", (seller,))
     return [dict(id=r[0], bt=r[1], bid=r[2], direction=r[3], amount=float(r[4] or 0), scope=r[5], lotto=r[6], draw=r[7], note=r[8] or "",
-                 credit=float(r[9] or 0), by=r[10], at=r[11]) for r in c.fetchall()]
+                 credit=float(r[9] or 0), by=r[10], at=r[11], method=r[12]) for r in c.fetchall()]
 
 
 def account_summary(c, me):
@@ -2561,7 +2565,7 @@ def account_summary(c, me):
         t = {k: sum(d[k] for d in draws) for k in ("amount", "disc", "net", "payout", "profit", "paid", "due")}
         t["paid"] += extra; t["due"] -= extra
         name = get_target_name(c, bt, bid) if bid is not None else None
-        sell.append({"key": f"{bt}:{bid}", "kind": bt, "name": name or f"{bt} #{bid}", "draws": draws, **t,
+        sell.append({"key": f"{bt}:{bid}", "kind": bt, "name": name or f"{bt} #{bid}", "draws": draws, **t, "extra": extra,
                      "pending": sum(1 for d in draws if not d["has_result"])})
         for k in tot:
             tot[k] += t.get(k, 0.0)
@@ -2579,6 +2583,24 @@ def account_summary(c, me):
         t = {k: sum(d[k] for d in draws) for k in ("amount", "disc", "net", "payout", "profit", "paid", "due")}
         buy.append({"seller": seller, "draws": draws, **t, "paid": t["paid"] + extra, "due": t["due"] - extra})
     return {"sell": sell, "buy": buy, "tot": tot, "pays": pays}
+
+
+_PAY_METHODS = {"cash": "เงินสด", "transfer": "โอน", "other": "อื่นๆ"}
+
+
+def _pay_insert(c, me, kind, bid, direction, amount, scope, lotto, draw, note, method, add_credit):
+    """บันทึกรายการรับ/จ่าย 1 รายการ (ใช้ร่วมกันทุกทาง)  คืน (id, เครดิตที่เพิ่ม)"""
+    credit_add = amount if (direction == "receive" and add_credit and credit_enabled(c, kind, bid)) else 0.0
+    method = method if method in _PAY_METHODS else ""
+    c.execute("INSERT INTO Payments (seller, buyer_type, buyer_id, direction, amount, scope, lotto_name, draw_date, note, credit_added, by_user, created_at, method) "
+              "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+              (me["username"], kind, bid, direction, round(amount, 2), scope, lotto, draw, str(note or "")[:200], credit_add, me["username"],
+               get_thai_time().strftime("%Y-%m-%d %H:%M:%S"), method))
+    pid = c.fetchone()[0]
+    if credit_add:
+        c.execute(f"SELECT 1 FROM {_acct_table(kind)} WHERE id=%s FOR UPDATE", (bid,))
+        _ledger(c, kind, bid, credit_add, "payment", None, f"รับชำระ #{pid} จาก {me['username']}", me["username"])
+    return pid, credit_add
 
 
 def account_pay(c, me, form):
@@ -2604,22 +2626,9 @@ def account_pay(c, me, form):
     if not c.fetchone():
         return False, "ไม่พบรายการซื้อ-ขายกับบัญชีนี้"
     name = get_target_name(c, kind, bid) or f"{kind} #{bid}"
-    credit_add = 0.0
-    if direction == "receive" and form.get("add_credit"):
-        if credit_enabled(c, kind, bid):
-            credit_add = amount
-        else:
-            credit_add = 0.0
-    c.execute("INSERT INTO Payments (seller, buyer_type, buyer_id, direction, amount, scope, lotto_name, draw_date, note, credit_added, by_user, created_at) "
-              "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
-              (me["username"], kind, bid, direction, amount, scope, lotto, draw, str(form.get("note", ""))[:200], credit_add, me["username"],
-               get_thai_time().strftime("%Y-%m-%d %H:%M:%S")))
-    pid = c.fetchone()[0]
-    if credit_add:
-        c.execute(f"SELECT 1 FROM {_acct_table(kind)} WHERE id=%s FOR UPDATE", (bid,))
-        _ledger(c, kind, bid, credit_add, "payment", None, f"รับชำระ #{pid} จาก {me['username']}", me["username"])
+    pid, credit_add = _pay_insert(c, me, kind, bid, direction, amount, scope, lotto, draw, form.get("note", ""), form.get("method", ""), bool(form.get("add_credit")))
     what = "รับชำระจาก" if direction == "receive" else "จ่ายเงินให้"
-    msg = f"บันทึก{what} {name} {amount:,.2f} บาทแล้ว"
+    msg = f"บันทึก{what} {name} {amount:,.2f} บาทแล้ว (เลขที่รายการ #{pid})"
     if credit_add:
         msg += f" · เพิ่มเครดิตคืนให้ {credit_add:,.2f}"
     elif direction == "receive" and form.get("add_credit"):
@@ -2627,8 +2636,66 @@ def account_pay(c, me, form):
     return True, msg
 
 
-def account_void(c, me, pay_id):
-    """ยกเลิกรายการรับชำระ (ย้อนเครดิตที่เพิ่มไว้ด้วย)"""
+def _form_list(form, key):
+    try:
+        return [str(v) for v in form.getlist(key)]
+    except AttributeError:
+        v = form.get(key)
+        return [str(v)] if v else []
+
+
+def account_clear(c, me, form):
+    """เคลียร์ยอด: op=clear (ทุกงวดที่ออกผลแล้วของ 1 ราย) | clear_draw (งวดเดียว) | bulk (หลายรายที่ติ๊ก)
+    บันทึกเป็นรายการรับ/จ่ายรายงวด (งวดที่ยังไม่ออกผลจะข้าม)  คืน (ok, ข้อความ)"""
+    op = form.get("op")
+    data = account_summary(c, me)
+    by_key = {r["key"]: r for r in data["sell"]}
+    if op == "bulk":
+        keys = _form_list(form, "targets")
+    else:
+        keys = [str(form.get("target", ""))]
+    keys = [k for k in dict.fromkeys(keys) if k in by_key]
+    if not keys:
+        return False, "ไม่พบรายการที่จะเคลียร์"
+    only = None
+    if op == "clear_draw":
+        only = str(form.get("scope_key", ""))
+        if "||" not in only:
+            return False, "กรุณาเลือกงวด"
+    batch = get_thai_time().strftime("เคลียร์ยอด %d/%m %H:%M")
+    n_recv = n_pay = n_skip = 0
+    s_recv = s_pay = 0.0
+    for k in keys:
+        r = by_key[k]
+        kind, _, bid = k.partition(":")
+        if not bid.lstrip("-").isdigit():
+            n_skip += 1
+            continue
+        for d in r["draws"]:
+            if only is not None and f"{d['lotto']}||{d['draw']}" != only:
+                continue
+            if not d["has_result"]:
+                n_skip += 1
+                continue
+            due = round(d["due"], 2)
+            if abs(due) < 0.01:
+                continue
+            direction = "receive" if due > 0 else "pay"
+            _pay_insert(c, me, kind, int(bid), direction, abs(due), "draw", d["lotto"], d["draw"], batch, form.get("method", ""), bool(form.get("add_credit")))
+            if direction == "receive":
+                n_recv += 1; s_recv += abs(due)
+            else:
+                n_pay += 1; s_pay += abs(due)
+    if not (n_recv or n_pay):
+        return False, "ไม่มียอดค้างที่เคลียร์ได้" + (f" (ข้ามงวดที่รอผล {n_skip} งวด)" if n_skip else "")
+    msg = f"เคลียร์ยอดแล้ว: รับ {s_recv:,.2f} ({n_recv} รายการ) · จ่าย {s_pay:,.2f} ({n_pay} รายการ) · สุทธิ {s_recv - s_pay:+,.2f}"
+    if n_skip:
+        msg += f" · ข้ามงวดที่รอผล {n_skip} งวด"
+    return True, msg
+
+
+def account_void(c, me, pay_id, reason=""):
+    """ยกเลิกรายการรับชำระ (ย้อนเครดิตที่เพิ่มไว้ด้วย) พร้อมบันทึกผู้ยกเลิก/เวลา/เหตุผล"""
     c.execute("SELECT seller, buyer_type, buyer_id, credit_added, COALESCE(voided,FALSE) FROM Payments WHERE id=%s FOR UPDATE", (pay_id,))
     r = c.fetchone()
     if not r:
@@ -2637,58 +2704,187 @@ def account_void(c, me, pay_id):
         return False, "ยกเลิกได้เฉพาะรายการที่คุณบันทึก"
     if r[4]:
         return False, "รายการนี้ถูกยกเลิกไปแล้ว"
-    c.execute("UPDATE Payments SET voided=TRUE WHERE id=%s", (pay_id,))
+    c.execute("UPDATE Payments SET voided=TRUE, voided_by=%s, voided_at=%s, void_note=%s WHERE id=%s",
+              (me["username"], get_thai_time().strftime("%Y-%m-%d %H:%M:%S"), str(reason or "")[:200], pay_id))
     if float(r[3] or 0) > 0:
         _ledger(c, r[1], r[2], -float(r[3]), "adjust", None, f"ยกเลิกรับชำระ #{pay_id}", me["username"])
     return True, f"ยกเลิกรายการ #{pay_id} แล้ว" + (" (หักเครดิตที่เพิ่มไว้คืน)" if float(r[3] or 0) > 0 else "")
 
 
+def account_bills(c, me, kind, bid, results, half, cap=4000):
+    """บิล/เลขทุกรายการของคู่ค้า 1 ราย จัดตามงวด  -> {(lotto,draw): [bill...]}  (ใช้ตรวจสอบย้อนกลับ)"""
+    where = "username=%s AND COALESCE(customer_type,'Customer')=%s AND "
+    args = [me["username"], kind]
+    if bid is None:
+        where += "customer_id IS NULL"
+    else:
+        where += "customer_id=%s"
+        args.append(bid)
+    c.execute("SELECT id, COALESCE(bill_no,''), COALESCE(timestamp,''), COALESCE(lotto_name,''), draw_date, num, type, COALESCE(status,''), "
+              f"COALESCE(payout_rate,0), COALESCE(amount,0), COALESCE(discount,0), COALESCE(net,0) FROM Transactions WHERE {where} ORDER BY id LIMIT {cap + 1}", tuple(args))
+    rows = c.fetchall()
+    truncated = len(rows) > cap
+    out = {}
+    for (_i, bn, ts, lotto, draw, num, tt, status, rate, amt, disc, net) in rows[:cap]:
+        res = find_result(results, draw) if results else None
+        hs = set(find_result(half, draw) or ()) if half else set()
+        if status == "จ่ายครึ่ง":
+            hs.add(str(num).strip())
+        pay = row_payout(num, tt, float(amt), float(rate), res[0], res[1], hs) if res else 0.0
+        bills = out.setdefault((lotto, draw), {})
+        b = bills.setdefault(bn or "(ไม่มีเลขบิล)", {"bill_no": bn or "(ไม่มีเลขบิล)", "time": ts, "rows": [], "amount": 0.0, "net": 0.0, "payout": 0.0})
+        b["rows"].append({"num": num, "type": tt, "amt": float(amt), "net": float(net), "pay": pay, "half": status == "จ่ายครึ่ง"})
+        b["amount"] += float(amt); b["net"] += float(net); b["payout"] += pay
+    return {k: list(v.values()) for k, v in out.items()}, truncated
+
+
+def _all_payments(c, me, limit=300):
+    """ประวัติรับ/จ่ายทั้งหมด (รวมที่ยกเลิก) พร้อมชื่อคู่ค้า"""
+    c.execute("SELECT id, buyer_type, buyer_id, direction, amount, scope, COALESCE(lotto_name,''), COALESCE(draw_date,''), note, COALESCE(credit_added,0), "
+              "by_user, created_at, COALESCE(method,''), COALESCE(voided,FALSE), COALESCE(voided_by,''), COALESCE(voided_at,''), COALESCE(void_note,'') "
+              f"FROM Payments WHERE seller=%s ORDER BY id DESC LIMIT {int(limit)}", (me["username"],))
+    names = {}
+    out = []
+    for r in c.fetchall():
+        k = (r[1], r[2])
+        if k not in names:
+            names[k] = get_target_name(c, r[1], r[2]) or f"{r[1]} #{r[2]}"
+        out.append(dict(id=r[0], key=f"{r[1]}:{r[2]}", name=names[k], direction=r[3], amount=float(r[4] or 0), scope=r[5], lotto=r[6], draw=r[7],
+                        note=r[8] or "", credit=float(r[9] or 0), by=r[10], at=r[11], method=_PAY_METHODS.get(r[12], ""), voided=bool(r[13]),
+                        voided_by=r[14], voided_at=r[15], void_note=r[16]))
+    return out
+
+
+def account_audit(c, me, data):
+    """ตรวจสอบความถูกต้องของยอด: เทียบยอดจากฐานข้อมูลโดยตรงกับยอดที่หน้าบัญชีรวมได้"""
+    checks = []
+    sell = data["sell"]
+    c.execute("SELECT COALESCE(SUM(amount),0), COALESCE(SUM(discount),0), COALESCE(SUM(net),0), COUNT(*), COUNT(DISTINCT bill_no) FROM Transactions WHERE username=%s", (me["username"],))
+    db_amt, db_disc, db_net, db_rows, db_bills = [float(x or 0) for x in c.fetchone()]
+    s_amt = sum(r["amount"] for r in sell); s_disc = sum(r["disc"] for r in sell); s_net = sum(r["net"] for r in sell)
+
+    def chk(label, a, b, note="", tol=0.01):
+        checks.append({"label": label, "a": a, "b": b, "ok": abs(a - b) <= tol, "note": note})
+    chk("ยอดซื้อรวม: ฐานข้อมูลตรง vs ที่รวมในหน้านี้", db_amt, s_amt)
+    chk("ส่วนลดรวม: ฐานข้อมูลตรง vs ที่รวมในหน้านี้", db_disc, s_disc)
+    chk("ยอดสุทธิรวม: ฐานข้อมูลตรง vs ที่รวมในหน้านี้", db_net, s_net)
+    c.execute("SELECT COALESCE(SUM(CASE WHEN direction='receive' THEN amount ELSE -amount END),0) FROM Payments WHERE seller=%s AND NOT COALESCE(voided,FALSE)", (me["username"],))
+    db_paid = float(c.fetchone()[0] or 0)
+    chk("รับ−จ่ายสุทธิ: ตารางรับชำระ vs ยอดชำระที่นำไปหักในหน้านี้", db_paid, data["tot"]["paid"], "ถ้าไม่ตรง แปลว่ามีเงินที่ไม่ได้ถูกนำไปหักกับงวดใด")
+    chk("กำไร − ชำระแล้ว = ค้าง (ทุกราย)", data["tot"]["profit"] - data["tot"]["paid"], data["tot"]["due"])
+    keys = {r["key"] for r in sell}
+    orphan = [p for p in data["pays"] if f"{p['bt']}:{p['bid']}" not in keys]
+    checks.append({"label": "รายการรับ/จ่ายที่ไม่มีบิลขายรองรับ (ควรเป็น 0)", "a": float(len(orphan)), "b": 0.0, "ok": not orphan, "note": "", "count": True})
+    over = [r["name"] for r in sell if r["paid"] != 0 and abs(r["paid"]) > abs(r["profit"]) + 0.01 and r["profit"] * r["paid"] >= 0]
+    checks.append({"label": "ชำระเกินยอดที่ควรได้/ต้องจ่าย (ควรเป็น 0)", "a": float(len(over)), "b": 0.0, "ok": not over, "note": ", ".join(over[:5]), "count": True})
+    pend = sum(r["pending"] for r in sell)
+    checks.append({"label": "งวดที่ยังไม่ออกผล (ยอดจ่ายรางวัลยังเป็น 0 จึงยังเคลียร์ไม่ได้)", "a": float(pend), "b": 0.0, "ok": pend == 0, "note": "", "count": True, "warn": True})
+    c.execute("SELECT COUNT(*) FROM Payments WHERE seller=%s AND COALESCE(voided,FALSE)", (me["username"],))
+    voided = c.fetchone()[0] or 0
+    return {"checks": checks, "rows": int(db_rows), "bills": int(db_bills), "voided": int(voided), "all_ok": all(k["ok"] or k.get("warn") for k in checks)}
+
+
+def account_export_csv(c, me):
+    """ส่งออก CSV (สรุปรายงวด + ประวัติรับ/จ่าย) เพื่อตรวจสอบนอกระบบ"""
+    data = account_summary(c, me)
+    s = io.StringIO()
+    w = csv.writer(s)
+    w.writerow(["# สรุปบัญชีรายคู่ค้า/รายงวด", me["username"], get_thai_time().strftime("%Y-%m-%d %H:%M:%S"), BUILD])
+    w.writerow(["คู่ค้า", "ประเภท", "หวย", "งวด", "ออกผลแล้ว", "ยอดซื้อ", "ส่วนลด", "สุทธิ", "จ่ายรางวัล", "กำไร/ขาดทุน", "ชำระแล้ว", "ค้าง(+ค้างรับ/-ต้องจ่าย)"])
+    for r in data["sell"]:
+        for d in r["draws"]:
+            w.writerow([r["name"], "ลูกค้า" if r["kind"] == "Customer" else "สายงาน", d["lotto"], d["draw"], "ใช่" if d["has_result"] else "รอผล",
+                        round(d["amount"], 2), round(d["disc"], 2), round(d["net"], 2), round(d["payout"], 2), round(d["profit"], 2), round(d["paid"], 2), round(d["due"], 2)])
+    t = data["tot"]
+    w.writerow(["รวมทั้งหมด", "", "", "", "", round(t["amount"], 2), "", round(t["net"], 2), round(t["payout"], 2), round(t["profit"], 2), round(t["paid"], 2), round(t["due"], 2)])
+    w.writerow([])
+    w.writerow(["# ประวัติรับ/จ่าย"])
+    w.writerow(["เลขที่", "เวลา", "คู่ค้า", "รายการ", "จำนวน", "ชำระเป็น", "ช่องทาง", "เครดิตที่เพิ่ม", "หมายเหตุ", "ผู้บันทึก", "สถานะ", "ผู้ยกเลิก", "เวลายกเลิก", "เหตุผลยกเลิก"])
+    for p in _all_payments(c, me, 5000)[::-1]:
+        sc = {"total": "ยอดรวม", "lotto": "หวย " + p["lotto"], "draw": f"{p['lotto']} {p['draw']}"}.get(p["scope"], p["scope"])
+        w.writerow([p["id"], p["at"], p["name"], "รับชำระ" if p["direction"] == "receive" else "จ่ายเงิน", p["amount"], sc, p["method"], p["credit"], p["note"],
+                    p["by"], "ยกเลิกแล้ว" if p["voided"] else "ใช้งาน", p["voided_by"], p["voided_at"], p["void_note"]])
+    return ("﻿" + s.getvalue()).encode("utf-8")
+
+
 _ACCT_HTML = """
-<div class="container-fluid my-3" style="max-width:1200px">
-  <h3 class="fw-bold text-primary">📒 บัญชี / รับชำระ</h3>
+<style>
+@media print{ .no-print, nav, .navbar, footer {display:none!important} .print-only{display:block!important} body{background:#fff!important} }
+.print-only{display:none}
+.acct-card{border:1px solid #dee2e6;border-radius:.5rem;background:#fff;padding:.5rem .6rem}
+.acct-sub td{background:#f8f9fa}
+</style>
+{% macro drawtbl(r, act, cpkey) %}
+<div class="table-responsive"><table class="table table-sm table-bordered text-center align-middle mb-1 bg-white">
+  <thead class="table-secondary"><tr><th>หวย</th><th>งวด</th><th>ยอดซื้อ</th><th>ส่วนลด</th><th>สุทธิ</th><th>จ่ายรางวัล</th><th>กำไร/ขาดทุน</th><th>ชำระแล้ว</th><th>ค้าง</th><th class="no-print"></th></tr></thead>
+  <tbody>{% for d in r.draws %}<tr>
+    <td>{{ d.lotto or '-' }}</td><td>{{ d.draw }}{% if not d.has_result %} <span class="badge bg-secondary">รอผล</span>{% endif %}</td>
+    <td>{{ "{:,.2f}".format(d.amount) }}</td><td>{{ "{:,.2f}".format(d.disc) }}</td><td>{{ "{:,.2f}".format(d.net) }}</td>
+    <td class="text-danger">{{ "{:,.2f}".format(d.payout) }}</td>
+    <td class="{{ 'text-success' if d.profit >= 0 else 'text-danger' }}">{{ "{:+,.2f}".format(d.profit) }}</td>
+    <td>{{ "{:,.2f}".format(d.paid) }}</td>
+    <td class="fw-bold {{ 'text-danger' if d.due > 0.004 else ('text-primary' if d.due < -0.004 else 'text-muted') }}">{{ "{:,.2f}".format(d.due) }}</td>
+    <td class="no-print">{% if d.has_result and d.due|abs > 0.004 %}
+      <form method="POST" action="{{ action }}" class="m-0" onsubmit="return confirm('{{ 'รับ' if d.due > 0 else 'จ่าย' }}เงิน {{ r.name }} {{ '{:,.2f}'.format(d.due|abs) }} บาท (งวด {{ d.draw }}) ?')">
+        {% for k, v in hidden.items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+        <input type="hidden" name="op" value="clear_draw"><input type="hidden" name="target" value="{{ r.key }}"><input type="hidden" name="scope_key" value="{{ d.lotto }}||{{ d.draw }}">
+        <input type="hidden" name="add_credit" value="1">{% if cpkey %}<input type="hidden" name="cp" value="{{ cpkey }}">{% endif %}
+        <button class="btn btn-sm {{ 'btn-success' if d.due > 0 else 'btn-warning' }} py-0">{{ 'รับเต็ม' if d.due > 0 else 'จ่ายเต็ม' }}</button></form>
+      {% elif d.has_result %}<span class="text-success small">✔ เคลียร์แล้ว</span>{% endif %}</td></tr>{% endfor %}</tbody>
+</table></div>
+{% endmacro %}
+
+<div class="container-fluid my-3" style="max-width:1250px">
+  <div class="d-flex flex-wrap justify-content-between align-items-center mb-2 no-print">
+    <h3 class="fw-bold text-primary mb-0">📒 บัญชี / เคลียร์ยอดซื้อ-ขาย</h3>
+    <div class="d-flex gap-2">
+      <a class="btn btn-sm btn-outline-secondary" href="{{ export_url }}">⬇️ ส่งออก CSV</a>
+      <button type="button" class="btn btn-sm btn-outline-secondary" onclick="window.print()">🖨️ พิมพ์</button>
+    </div>
+  </div>
+  <div class="print-only mb-2"><b>ใบแจ้งยอดบัญชี</b> · ผู้ขาย: {{ me_name }} · พิมพ์เมื่อ {{ now }}</div>
+
   {% if detail %}
-  <a href="{{ page }}{{ qs0 }}" class="btn btn-sm btn-outline-secondary mb-2">← กลับสรุปรวม</a>
+  <a href="{{ page }}{{ qs0 }}" class="btn btn-sm btn-outline-secondary mb-2 no-print">← กลับสรุปรวม</a>
   <div class="card shadow-sm mb-3"><div class="card-body">
     <h5 class="fw-bold">{{ detail.name }} <span class="badge bg-secondary">{{ 'ลูกค้า' if detail.kind == 'Customer' else 'ผู้ใช้/สายงาน' }}</span></h5>
     <div class="row text-center g-2 mb-2">
       <div class="col"><div class="border rounded p-2">ยอดขาย(สุทธิ)<br><b>{{ "{:,.2f}".format(detail.net) }}</b></div></div>
       <div class="col"><div class="border rounded p-2">จ่ายรางวัล<br><b class="text-danger">{{ "{:,.2f}".format(detail.payout) }}</b></div></div>
       <div class="col"><div class="border rounded p-2">กำไร/ขาดทุน<br><b class="{{ 'text-success' if detail.profit >= 0 else 'text-danger' }}">{{ "{:+,.2f}".format(detail.profit) }}</b></div></div>
-      <div class="col"><div class="border rounded p-2">รับชำระแล้ว<br><b>{{ "{:,.2f}".format(detail.paid) }}</b></div></div>
-      <div class="col"><div class="border rounded p-2 {{ 'bg-warning-subtle' if detail.due|abs > 0.004 }}">{{ 'ค้างชำระ' if detail.due >= 0 else 'เราต้องจ่ายเขา' }}<br><b class="fs-5">{{ "{:,.2f}".format(detail.due|abs) }}</b></div></div>
+      <div class="col"><div class="border rounded p-2">ชำระแล้ว<br><b>{{ "{:,.2f}".format(detail.paid) }}</b></div></div>
+      <div class="col"><div class="border rounded p-2 {{ 'bg-warning-subtle' if detail.due|abs > 0.004 }}">{{ 'ค้างชำระ (เขาต้องจ่ายเรา)' if detail.due >= 0 else 'เราต้องจ่ายเขา' }}<br><b class="fs-5">{{ "{:,.2f}".format(detail.due|abs) }}</b></div></div>
     </div>
-    <div class="table-responsive"><table class="table table-sm table-bordered text-center align-middle">
-      <thead class="table-dark"><tr><th>หวย</th><th>งวด</th><th>ยอดซื้อ</th><th>ส่วนลด</th><th>สุทธิ</th><th>จ่ายรางวัล</th><th>กำไร/ขาดทุน</th><th>ชำระแล้ว</th><th>ค้าง</th></tr></thead>
-      <tbody>{% for d in detail.draws %}<tr>
-        <td>{{ d.lotto or '-' }}</td><td>{{ d.draw }}{% if not d.has_result %} <span class="badge bg-secondary">รอผล</span>{% endif %}</td>
-        <td>{{ "{:,.2f}".format(d.amount) }}</td><td>{{ "{:,.2f}".format(d.disc) }}</td><td>{{ "{:,.2f}".format(d.net) }}</td>
-        <td class="text-danger">{{ "{:,.2f}".format(d.payout) }}</td>
-        <td class="{{ 'text-success' if d.profit >= 0 else 'text-danger' }}">{{ "{:+,.2f}".format(d.profit) }}</td>
-        <td>{{ "{:,.2f}".format(d.paid) }}</td><td class="fw-bold">{{ "{:,.2f}".format(d.due) }}</td></tr>{% endfor %}</tbody>
-    </table></div>
+    {{ drawtbl(detail, true, detail.key) }}
+    <div class="small text-muted">ตรวจยอด: ผลรวมค้างรายงวด = {{ "{:,.2f}".format(detail.draw_due_sum) }}{% if detail.extra %} · เงินที่ไม่มีงวดรองรับ {{ "{:,.2f}".format(detail.extra) }}{% endif %} →
+      ค้างรวม {{ "{:,.2f}".format(detail.due) }} {% if (detail.draw_due_sum - detail.extra - detail.due)|abs < 0.01 %}<span class="text-success">✔ ตรงกัน</span>{% else %}<span class="text-danger">✘ ไม่ตรง</span>{% endif %}</div>
   </div></div>
 
-  {% if can_pay %}
-  <div class="card shadow-sm mb-3 border-success"><div class="card-body">
+  <div class="card shadow-sm mb-3 border-success no-print"><div class="card-body">
     <h6 class="fw-bold">💵 บันทึกรับชำระ / จ่ายเงิน</h6>
     <form method="POST" action="{{ action }}" class="row g-2 align-items-end">
       {% for k, v in hidden.items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
-      <input type="hidden" name="op" value="pay"><input type="hidden" name="target" value="{{ detail.key }}">
+      <input type="hidden" name="target" value="{{ detail.key }}"><input type="hidden" name="cp" value="{{ detail.key }}">
       <div class="col-md-2"><label class="form-label small mb-0">รายการ</label>
-        <select name="direction" class="form-select form-select-sm"><option value="receive">รับชำระจากเขา</option><option value="pay">จ่ายเงินให้เขา</option></select></div>
+        <select name="direction" class="form-select form-select-sm"><option value="receive" {{ 'selected' if detail.due >= 0 }}>รับชำระจากเขา</option><option value="pay" {{ 'selected' if detail.due < 0 }}>จ่ายเงินให้เขา</option></select></div>
       <div class="col-md-2"><label class="form-label small mb-0">จำนวนเงิน</label>
         <div class="input-group input-group-sm"><input type="number" step="0.01" min="0.01" name="amount" id="payAmt" class="form-control" required>
         <button type="button" class="btn btn-outline-secondary" onclick="document.getElementById('payAmt').value='{{ '%.2f'|format(detail.due|abs) }}'">เต็มยอด</button></div></div>
+      <div class="col-md-2"><label class="form-label small mb-0">ช่องทาง</label>
+        <select name="method" class="form-select form-select-sm"><option value="cash">เงินสด</option><option value="transfer">โอน</option><option value="other">อื่นๆ</option></select></div>
       <div class="col-md-3"><label class="form-label small mb-0">ชำระเป็น</label>
         <select name="scope" id="payScope" class="form-select form-select-sm" onchange="payScopeChg()">
           <option value="total">ยอดรวมทั้งหมด (ตัดงวดเก่าก่อน)</option><option value="lotto">รายหวย</option><option value="draw">รายงวด</option></select></div>
       <div class="col-md-3" id="scopeKeyBox" style="display:none"><label class="form-label small mb-0">เลือก</label>
         <select name="scope_key" id="scopeKey" class="form-select form-select-sm"></select></div>
-      <div class="col-md-2"><label class="form-label small mb-0">หมายเหตุ</label><input type="text" name="note" maxlength="200" class="form-control form-control-sm"></div>
+      <div class="col-md-3"><label class="form-label small mb-0">หมายเหตุ</label><input type="text" name="note" maxlength="200" class="form-control form-control-sm"></div>
       <div class="col-12 d-flex flex-wrap gap-3 align-items-center">
         <div class="form-check"><input class="form-check-input" type="checkbox" name="add_credit" value="1" id="addCr" checked>
           <label class="form-check-label small" for="addCr">โอนยอดที่รับชำระเป็นเครดิตคืนให้ผู้ซื้อ (เฉพาะ "รับชำระ" และบัญชีที่เปิดระบบเครดิต)</label></div>
-        <button class="btn btn-success btn-sm fw-bold px-4">บันทึก</button>
+        <button type="submit" name="op" value="pay" class="btn btn-success btn-sm fw-bold px-4">บันทึก</button>
+        {% if detail.draws|selectattr('has_result')|list and detail.due|abs > 0.004 %}
+        <button type="submit" name="op" value="clear" class="btn btn-outline-success btn-sm" formnovalidate onclick="document.getElementById('payAmt').removeAttribute('required');return confirm('เคลียร์ทุกงวดที่ออกผลแล้วของ {{ detail.name }} ?')">⚡ เคลียร์ทุกงวดที่ออกผลแล้ว</button>
+        {% endif %}
       </div>
     </form>
     <script>
@@ -2698,34 +2894,73 @@ _ACCT_HTML = """
       (s==='lotto'?LOTTOS:DRAWS).forEach(function(o){var e=document.createElement('option');e.value=o[0];e.textContent=o[1];k.appendChild(e);});}
     </script>
   </div></div>
-  {% endif %}
 
-  <h6 class="fw-bold">📜 ประวัติรับชำระ</h6>
-  <div class="table-responsive"><table class="table table-sm table-bordered text-center align-middle">
-    <thead class="table-light"><tr><th>#</th><th>เวลา</th><th>รายการ</th><th>จำนวน</th><th>ชำระเป็น</th><th>เครดิตที่เพิ่ม</th><th>หมายเหตุ</th><th></th></tr></thead>
-    <tbody>{% for p in pays %}<tr><td>{{ p.id }}</td><td>{{ p.at }}</td><td>{{ 'รับชำระ' if p.direction == 'receive' else 'จ่ายเงิน' }}</td>
-      <td class="fw-bold">{{ "{:,.2f}".format(p.amount) }}</td>
-      <td>{{ {'total': 'ยอดรวม', 'lotto': 'รายหวย: ' ~ p.lotto, 'draw': 'งวด: ' ~ p.lotto ~ ' ' ~ p.draw}[p.scope] }}</td>
-      <td>{{ "{:,.2f}".format(p.credit) if p.credit else '-' }}</td><td>{{ p.note }}</td>
-      <td><form method="POST" action="{{ action }}" class="m-0" onsubmit="return confirm('ยกเลิกรายการ #{{ p.id }} ?')">
-        {% for k, v in hidden.items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
-        <input type="hidden" name="op" value="void"><input type="hidden" name="pay_id" value="{{ p.id }}"><input type="hidden" name="cp" value="{{ detail.key }}">
-        <button class="btn btn-link btn-sm text-danger p-0">ยกเลิก</button></form></td></tr>
-    {% else %}<tr><td colspan="8" class="text-muted">ยังไม่มีรายการ</td></tr>{% endfor %}</tbody></table></div>
+  <h6 class="fw-bold">🧾 บิลและเลขที่ซื้อ (ตรวจย้อนกลับได้ทุกรายการ)</h6>
+  {% for d in detail.draws %}
+  <details class="mb-2 border rounded bg-white" {{ 'open' if loop.first and detail.draws|length == 1 }}>
+    <summary class="px-2 py-1 fw-bold" style="cursor:pointer">{{ d.lotto or '-' }} · งวด {{ d.draw }} <span class="small fw-normal text-muted">— {{ bills.get((d.lotto, d.draw), [])|length }} บิล · สุทธิ {{ "{:,.2f}".format(d.net) }} · จ่ายรางวัล {{ "{:,.2f}".format(d.payout) }}</span></summary>
+    <div class="p-2">
+    {% for b in bills.get((d.lotto, d.draw), []) %}
+      <details class="border rounded mb-1 px-2"><summary class="small" style="cursor:pointer"><b>{{ b.bill_no }}</b> · {{ b.time }} · {{ b.rows|length }} รายการ · ยอด {{ "{:,.0f}".format(b.amount) }} · สุทธิ {{ "{:,.2f}".format(b.net) }}{% if b.payout %} · <span class="text-danger">ถูกรางวัล {{ "{:,.2f}".format(b.payout) }}</span>{% endif %}</summary>
+        <table class="table table-sm table-bordered text-center mb-1"><thead class="table-light"><tr><th>เลข</th><th>ประเภท</th><th>ยอด</th><th>สุทธิ</th><th>รางวัล</th></tr></thead>
+        <tbody>{% for x in b.rows %}<tr class="{{ 'table-danger' if x.pay }}"><td>{{ x.num }}{% if x.half %} <span class="badge bg-info">จ่ายครึ่ง</span>{% endif %}</td><td>{{ x.type }}</td><td>{{ "{:,.0f}".format(x.amt) }}</td><td>{{ "{:,.2f}".format(x.net) }}</td><td>{{ "{:,.2f}".format(x.pay) if x.pay else '-' }}</td></tr>{% endfor %}</tbody></table>
+      </details>
+    {% else %}<div class="text-muted small">ไม่พบบิล</div>{% endfor %}
+    </div>
+  </details>
+  {% endfor %}
+  {% if bills_truncated %}<div class="alert alert-warning small">แสดงรายการสูงสุด 4,000 แถวแรก (ยอดรวมด้านบนยังคำนวณจากข้อมูลครบทุกแถว)</div>{% endif %}
+
+  <h6 class="fw-bold mt-3">📜 ประวัติรับ/จ่ายของ {{ detail.name }}</h6>
+  {{ histtbl(pays, false) }}
 
   {% else %}
-  <div class="row text-center g-2 mb-3">
-    <div class="col-6 col-md"><div class="border rounded p-2 bg-white">ยอดขายรวม(สุทธิ)<br><b class="fs-5">{{ "{:,.2f}".format(tot.net) }}</b></div></div>
-    <div class="col-6 col-md"><div class="border rounded p-2 bg-white">จ่ายรางวัลรวม<br><b class="fs-5 text-danger">{{ "{:,.2f}".format(tot.payout) }}</b></div></div>
-    <div class="col-6 col-md"><div class="border rounded p-2 bg-white">กำไร/ขาดทุน<br><b class="fs-5 {{ 'text-success' if tot.profit >= 0 else 'text-danger' }}">{{ "{:+,.2f}".format(tot.profit) }}</b></div></div>
-    <div class="col-6 col-md"><div class="border rounded p-2 bg-white">รับชำระแล้ว<br><b class="fs-5">{{ "{:,.2f}".format(tot.paid) }}</b></div></div>
-    <div class="col-12 col-md"><div class="border rounded p-2 bg-warning-subtle">ยอดค้างรับสุทธิ<br><b class="fs-5">{{ "{:,.2f}".format(tot.due) }}</b></div></div>
+
+  <form method="GET" action="{{ page }}" class="card card-body shadow-sm mb-3 no-print">
+    {% for k, v in hidden.items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+    <div class="row g-2 align-items-end">
+      <div class="col-md-3"><label class="form-label small mb-0">ค้นหาชื่อ</label><input name="q" value="{{ flt.q }}" class="form-control form-control-sm" placeholder="ชื่อลูกค้า/สายงาน"></div>
+      <div class="col-md-2"><label class="form-label small mb-0">ประเภท</label><select name="kind" class="form-select form-select-sm">
+        <option value="">ทั้งหมด</option><option value="Customer" {{ 'selected' if flt.kind == 'Customer' }}>ลูกค้า</option><option value="User" {{ 'selected' if flt.kind == 'User' }}>สายงาน</option></select></div>
+      <div class="col-md-2"><label class="form-label small mb-0">สถานะ</label><select name="st" class="form-select form-select-sm">
+        {% for v, t in [('', 'ทั้งหมด'), ('recv', 'ค้างรับ (เขาต้องจ่ายเรา)'), ('pay', 'ต้องจ่าย (เราต้องจ่ายเขา)'), ('due', 'มียอดค้างทั้งหมด'), ('clear', 'เคลียร์แล้ว'), ('pending', 'มีงวดรอผล')] %}
+        <option value="{{ v }}" {{ 'selected' if flt.st == v }}>{{ t }}</option>{% endfor %}</select></div>
+      <div class="col-md-2"><label class="form-label small mb-0">หวย</label><select name="lt" class="form-select form-select-sm"><option value="">ทั้งหมด</option>
+        {% for l in all_lottos %}<option value="{{ l }}" {{ 'selected' if flt.lt == l }}>{{ l or '(ไม่ระบุ)' }}</option>{% endfor %}</select></div>
+      <div class="col-md-2"><label class="form-label small mb-0">งวด</label><select name="df" class="form-select form-select-sm"><option value="">ทั้งหมด</option>
+        {% for dd in all_draws %}<option value="{{ dd }}" {{ 'selected' if flt.df == dd }}>{{ dd }}</option>{% endfor %}</select></div>
+      <div class="col-md-1 d-grid"><button class="btn btn-primary btn-sm">กรอง</button></div>
+    </div>
+    {% if flt_on %}<div class="small mt-1">กำลังกรอง · <a href="{{ page }}{{ qs0 }}">ล้างตัวกรอง</a> · ตัวเลขด้านล่างคำนวณเฉพาะส่วนที่กรอง</div>{% endif %}
+  </form>
+
+  <div class="row text-center g-2 mb-2">
+    <div class="col-6 col-md"><div class="acct-card">ยอดขาย (สุทธิ)<br><b class="fs-5">{{ "{:,.2f}".format(tot.net) }}</b></div></div>
+    <div class="col-6 col-md"><div class="acct-card">จ่ายรางวัล<br><b class="fs-5 text-danger">{{ "{:,.2f}".format(tot.payout) }}</b></div></div>
+    <div class="col-6 col-md"><div class="acct-card">กำไร/ขาดทุน<br><b class="fs-5 {{ 'text-success' if tot.profit >= 0 else 'text-danger' }}">{{ "{:+,.2f}".format(tot.profit) }}</b></div></div>
+    <div class="col-6 col-md"><div class="acct-card">ชำระแล้ว (รับ−จ่าย)<br><b class="fs-5">{{ "{:,.2f}".format(tot.paid) }}</b></div></div>
   </div>
-  <div class="small text-muted mb-2">คำนวณจากบิลที่คุณคีย์ขาย (ลูกค้าและผู้ใช้ใต้สาย) และผลรางวัลที่บันทึกแล้ว · งวดที่ยังไม่ออกผลจะนับเงินรางวัลเป็น 0 (ติดป้าย "รอผล")</div>
+  <div class="row text-center g-2 mb-3">
+    <div class="col-12 col-md-4"><div class="acct-card bg-success-subtle">ค้างรับ (ผู้ซื้อต้องจ่ายเรา)<br><b class="fs-5 text-success">{{ "{:,.2f}".format(tot.recv) }}</b> <span class="small text-muted">{{ tot.n_recv }} ราย</span></div></div>
+    <div class="col-12 col-md-4"><div class="acct-card bg-danger-subtle">ต้องจ่าย (เราต้องจ่ายผู้ซื้อ)<br><b class="fs-5 text-danger">{{ "{:,.2f}".format(tot.pay) }}</b> <span class="small text-muted">{{ tot.n_pay }} ราย</span></div></div>
+    <div class="col-12 col-md-4"><div class="acct-card bg-warning-subtle">ยอดค้างสุทธิ<br><b class="fs-5">{{ "{:+,.2f}".format(tot.due) }}</b> <span class="small text-muted">({{ 'ได้เงินเข้า' if tot.due >= 0 else 'เงินออก' }})</span></div></div>
+  </div>
+  <div class="small text-muted mb-2">คำนวณจากบิลที่คุณคีย์ขาย (ลูกค้าและผู้ใช้ใต้สาย) และผลรางวัลที่บันทึกแล้ว · งวดที่ยังไม่ออกผลจะนับเงินรางวัลเป็น 0 (ติดป้าย "รอผล") และยังเคลียร์ไม่ได้</div>
+
   <h5 class="fw-bold mt-3">👥 บัญชีที่คุณเป็นผู้ขาย</h5>
+  <form id="bulkForm" method="POST" action="{{ action }}" class="no-print d-flex flex-wrap gap-2 align-items-center mb-2"
+        onsubmit="var n=document.querySelectorAll('.bulkChk:checked').length;if(!n){alert('ติ๊กเลือกรายที่จะเคลียร์ก่อน');return false;}return confirm('เคลียร์ยอด '+n+' ราย (เฉพาะงวดที่ออกผลแล้ว) ?');">
+    {% for k, v in hidden.items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+    <input type="hidden" name="op" value="bulk"><input type="hidden" name="add_credit" value="1">
+    <select name="method" class="form-select form-select-sm" style="width:auto"><option value="cash">เงินสด</option><option value="transfer">โอน</option><option value="other">อื่นๆ</option></select>
+    <button class="btn btn-success btn-sm fw-bold">⚡ เคลียร์ยอดที่เลือก</button>
+    <span class="small text-muted">ระบบจะบันทึกรับ/จ่ายรายงวดให้พอดียอดค้างของแต่ละงวดที่ออกผลแล้ว (ยกเลิกย้อนหลังได้ในประวัติ)</span>
+  </form>
   <div class="table-responsive"><table class="table table-sm table-hover table-bordered text-center align-middle bg-white">
-    <thead class="table-dark"><tr><th>ชื่อ</th><th>ประเภท</th><th>ยอดซื้อ</th><th>ส่วนลด</th><th>สุทธิ</th><th>จ่ายรางวัล</th><th>กำไร/ขาดทุน</th><th>รับชำระแล้ว</th><th>ค้าง</th><th></th></tr></thead>
+    <thead class="table-dark"><tr><th class="no-print"><input type="checkbox" onclick="document.querySelectorAll('.bulkChk').forEach(function(x){x.checked=this.checked}.bind(this))"></th>
+      <th>ชื่อ</th><th>ประเภท</th><th>ยอดซื้อ</th><th>ส่วนลด</th><th>สุทธิ</th><th>จ่ายรางวัล</th><th>กำไร/ขาดทุน</th><th>ชำระแล้ว</th><th>ค้าง</th><th>สถานะ</th><th class="no-print"></th></tr></thead>
     <tbody>{% for r in sell %}<tr>
+      <td class="no-print"><input type="checkbox" class="bulkChk" name="targets" value="{{ r.key }}" form="bulkForm" {{ 'disabled' if r.due|abs < 0.004 }}></td>
       <td class="text-start fw-bold">{{ r.name }}{% if r.pending %} <span class="badge bg-secondary">รอผล {{ r.pending }}</span>{% endif %}</td>
       <td>{{ 'ลูกค้า' if r.kind == 'Customer' else 'สายงาน' }}</td>
       <td>{{ "{:,.2f}".format(r.amount) }}</td><td>{{ "{:,.2f}".format(r.disc) }}</td><td>{{ "{:,.2f}".format(r.net) }}</td>
@@ -2733,8 +2968,12 @@ _ACCT_HTML = """
       <td class="{{ 'text-success' if r.profit >= 0 else 'text-danger' }}">{{ "{:+,.2f}".format(r.profit) }}</td>
       <td>{{ "{:,.2f}".format(r.paid) }}</td>
       <td class="fw-bold {{ 'text-danger' if r.due > 0.004 else ('text-primary' if r.due < -0.004 else 'text-muted') }}">{{ "{:,.2f}".format(r.due) }}</td>
-      <td><a class="btn btn-sm btn-success" href="{{ page }}?cp={{ r.key }}{{ qs }}">รายละเอียด/รับชำระ</a></td></tr>
-    {% else %}<tr><td colspan="10" class="text-muted py-3">ยังไม่มียอดขาย</td></tr>{% endfor %}</tbody></table></div>
+      <td>{% if r.due > 0.004 %}<span class="badge bg-success">ค้างรับ</span>{% elif r.due < -0.004 %}<span class="badge bg-danger">ต้องจ่าย</span>{% else %}<span class="badge bg-light text-dark border">เคลียร์แล้ว</span>{% endif %}</td>
+      <td class="no-print text-nowrap">
+        <button type="button" class="btn btn-sm btn-outline-secondary py-0" onclick="var t=document.getElementById('sub{{ loop.index }}');t.style.display=t.style.display==='none'?'':'none'">งวด ▾</button>
+        <a class="btn btn-sm btn-success py-0" href="{{ page }}?cp={{ r.key }}{{ qs }}">รายละเอียด/รับชำระ</a></td></tr>
+      <tr id="sub{{ loop.index }}" class="acct-sub" style="display:none"><td colspan="12" class="text-start">{{ drawtbl(r, false, '') }}</td></tr>
+    {% else %}<tr><td colspan="12" class="text-muted py-3">ไม่พบข้อมูล</td></tr>{% endfor %}</tbody></table></div>
   <div class="small text-muted">ค้างเป็น <b class="text-danger">บวก</b> = ผู้ซื้อค้างจ่ายเรา · <b class="text-primary">ลบ</b> = เราต้องจ่ายผู้ซื้อ (เช่น ถูกรางวัลมากกว่ายอดซื้อ)</div>
 
   {% if buy %}
@@ -2745,27 +2984,114 @@ _ACCT_HTML = """
       <td class="{{ 'text-success' if r.payout - r.net >= 0 else 'text-danger' }}">{{ "{:+,.2f}".format(r.payout - r.net) }}</td>
       <td>{{ "{:,.2f}".format(r.paid) }}</td><td class="fw-bold">{{ "{:,.2f}".format(r.due) }} <span class="small text-muted">({{ 'คุณต้องจ่าย' if r.due > 0.004 else ('เขาต้องจ่ายคุณ' if r.due < -0.004 else 'เคลียร์แล้ว') }})</span></td></tr>{% endfor %}</tbody></table></div>
   {% endif %}
+
+  <details class="card shadow-sm mt-4 mb-3 no-print" {{ 'open' if not audit.all_ok }}>
+    <summary class="card-header fw-bold" style="cursor:pointer">🔍 ตรวจสอบความถูกต้องของบัญชี
+      {% if audit.all_ok %}<span class="badge bg-success">ผ่านทุกข้อ</span>{% else %}<span class="badge bg-danger">พบข้อไม่ตรง</span>{% endif %}</summary>
+    <div class="card-body">
+      <div class="small text-muted mb-2">เทียบยอดที่หน้านี้รวมได้ กับยอดที่ดึงจากฐานข้อมูลโดยตรง (ทั้งหมด {{ audit.rows }} รายการ / {{ audit.bills }} บิล · รายการรับ/จ่ายที่ยกเลิกแล้ว {{ audit.voided }}) — ไม่ขึ้นกับตัวกรอง</div>
+      <table class="table table-sm table-bordered align-middle mb-0"><thead class="table-light"><tr><th>รายการตรวจ</th><th class="text-end">ค่าที่ 1</th><th class="text-end">ค่าที่ 2</th><th>ผล</th></tr></thead>
+      <tbody>{% for k in audit.checks %}<tr><td>{{ k.label }}{% if k.note %}<div class="small text-muted">{{ k.note }}</div>{% endif %}</td>
+        <td class="text-end">{{ "{:,.0f}".format(k.a) if k.count else "{:,.2f}".format(k.a) }}</td><td class="text-end">{{ "{:,.0f}".format(k.b) if k.count else "{:,.2f}".format(k.b) }}</td>
+        <td>{% if k.ok %}<span class="text-success">✔ ตรงกัน</span>{% elif k.warn %}<span class="text-warning">⚠ รอดำเนินการ</span>{% else %}<span class="text-danger">✘ ไม่ตรง</span>{% endif %}</td></tr>{% endfor %}</tbody></table>
+    </div>
+  </details>
+
+  <h5 class="fw-bold mt-3">📜 ประวัติรับ/จ่ายทั้งหมด (ล่าสุด {{ pays|length }} รายการ)</h5>
+  {{ histtbl(pays, true) }}
   {% endif %}
 </div>
 """
 
+_ACCT_MACROS = """
+{% macro histtbl(pays, show_name) %}
+<div class="table-responsive"><table class="table table-sm table-bordered text-center align-middle bg-white">
+  <thead class="table-light"><tr><th>#</th><th>เวลา</th>{% if show_name %}<th>คู่ค้า</th>{% endif %}<th>รายการ</th><th>จำนวน</th><th>ชำระเป็น</th><th>ช่องทาง</th><th>เครดิตที่เพิ่ม</th><th>หมายเหตุ</th><th>ผู้บันทึก</th><th class="no-print"></th></tr></thead>
+  <tbody>{% for p in pays %}<tr class="{{ 'text-decoration-line-through text-muted' if p.voided }}"><td>{{ p.id }}</td><td>{{ p.at }}</td>{% if show_name %}<td class="text-start"><a href="{{ page }}?cp={{ p.key }}{{ qs }}">{{ p.name }}</a></td>{% endif %}
+    <td>{{ 'รับชำระ' if p.direction == 'receive' else 'จ่ายเงิน' }}</td><td class="fw-bold">{{ "{:,.2f}".format(p.amount) }}</td>
+    <td>{{ {'total': 'ยอดรวม', 'lotto': 'รายหวย: ' ~ p.lotto, 'draw': 'งวด: ' ~ p.lotto ~ ' ' ~ p.draw}[p.scope] }}</td><td>{{ p.method or '-' }}</td>
+    <td>{{ "{:,.2f}".format(p.credit) if p.credit else '-' }}</td><td>{{ p.note }}</td><td>{{ p.by }}</td>
+    <td class="no-print">{% if p.voided %}<span class="small text-danger" style="text-decoration:none">ยกเลิกโดย {{ p.voided_by }} {{ p.voided_at }}{% if p.void_note %} ({{ p.void_note }}){% endif %}</span>
+      {% else %}<form method="POST" action="{{ action }}" class="m-0" onsubmit="var r=prompt('ยกเลิกรายการ #{{ p.id }} — ระบุเหตุผล (ไม่บังคับ)');if(r===null)return false;this.reason.value=r;return true;">
+        {% for k, v in hidden.items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+        <input type="hidden" name="op" value="void"><input type="hidden" name="pay_id" value="{{ p.id }}"><input type="hidden" name="reason" value="">{% if not show_name %}<input type="hidden" name="cp" value="{{ p.key }}">{% endif %}
+        <button class="btn btn-link btn-sm text-danger p-0">ยกเลิก</button></form>{% endif %}</td></tr>
+  {% else %}<tr><td colspan="11" class="text-muted">ยังไม่มีรายการ</td></tr>{% endfor %}</tbody></table></div>
+{% endmacro %}
+"""
 
-def render_accounts(c, me, page, action, hidden, cp=None, qs=""):
-    """หน้าบัญชี/รับชำระ  page='/accounts'  qs='&user=..&draw=..' (ใช้ต่อท้ายลิงก์)  คืน HTML"""
+
+def _acct_totals(rows):
+    t = {"amount": 0.0, "disc": 0.0, "net": 0.0, "payout": 0.0, "profit": 0.0, "paid": 0.0, "due": 0.0, "recv": 0.0, "pay": 0.0, "n_recv": 0, "n_pay": 0}
+    for r in rows:
+        for k in ("amount", "disc", "net", "payout", "profit", "paid", "due"):
+            t[k] += r[k]
+        if r["due"] > 0.004:
+            t["recv"] += r["due"]; t["n_recv"] += 1
+        elif r["due"] < -0.004:
+            t["pay"] += -r["due"]; t["n_pay"] += 1
+    return t
+
+
+def _acct_filter(sell, flt):
+    """กรองรายชื่อ/งวด  ถ้ากรองหวย/งวด จะรวมยอดใหม่เฉพาะงวดที่เลือก"""
+    out = []
+    q = (flt.get("q") or "").strip().casefold()
+    for r in sell:
+        if q and q not in r["name"].casefold():
+            continue
+        if flt.get("kind") and r["kind"] != flt["kind"]:
+            continue
+        if flt.get("lt") or flt.get("df"):
+            ds = [d for d in r["draws"] if (not flt.get("lt") or d["lotto"] == flt["lt"]) and (not flt.get("df") or d["draw"] == flt["df"])]
+            if not ds:
+                continue
+            r = dict(r, draws=ds, pending=sum(1 for d in ds if not d["has_result"]),
+                     **{k: sum(d[k] for d in ds) for k in ("amount", "disc", "net", "payout", "profit", "paid", "due")})
+        st = flt.get("st")
+        if st == "recv" and not r["due"] > 0.004: continue
+        if st == "pay" and not r["due"] < -0.004: continue
+        if st == "due" and abs(r["due"]) <= 0.004: continue
+        if st == "clear" and (abs(r["due"]) > 0.004 or r["pending"]): continue
+        if st == "pending" and not r["pending"]: continue
+        out.append(r)
+    return out
+
+
+def render_accounts(c, me, page, action, hidden, cp=None, qs="", flt=None, export_url=None):
+    """หน้าบัญชี/เคลียร์ยอด  page='/accounts'  qs='&user=..&draw=..' (ใช้ต่อท้ายลิงก์)  flt=ตัวกรองจาก query string  คืน HTML"""
+    flt = {k: str((flt or {}).get(k, "") or "") for k in ("q", "kind", "st", "lt", "df")}
     data = account_summary(c, me)
     detail = None
     if cp:
         detail = next((r for r in data["sell"] if r["key"] == cp), None)
     lottos = draws_opt = []
     pays = []
+    bills, truncated = {}, False
     if detail:
+        detail = dict(detail, draw_due_sum=sum(d["due"] for d in detail["draws"]))
         lottos = [[l, l or "(ไม่ระบุ)"] for l in dict.fromkeys(d["lotto"] for d in detail["draws"])]
         draws_opt = [[f"{d['lotto']}||{d['draw']}", f"{d['lotto']} งวด {d['draw']}"] for d in detail["draws"]]
         k_bt, _, k_id = cp.partition(":")
-        pays = [p for p in data["pays"] if (p["bt"], str(p["bid"])) == (k_bt, k_id)][::-1][:100]
-    return _Jinja(_ACCT_HTML, autoescape=True).render(
-        page=page, action=action, hidden=hidden, qs=qs, qs0=("?" + qs[1:]) if qs else "", sell=data["sell"], buy=data["buy"], tot=data["tot"],
-        detail=detail, can_pay=True, lottos=lottos, draws_opt=draws_opt, pays=pays)
+        pays = [p for p in _all_payments(c, me, 1000) if p["key"] == cp][:200]
+        results, half = _draw_lookups(c)
+        bills, truncated = account_bills(c, me, k_bt, _to_id(k_id), results, half)
+        rows, tot, audit = [], {}, {}
+        all_lottos = all_draws = []
+    else:
+        pays = _all_payments(c, me, 300)
+        all_lottos = list(dict.fromkeys(d["lotto"] for r in data["sell"] for d in r["draws"]))
+        all_draws = list(dict.fromkeys(d["draw"] for r in data["sell"] for d in r["draws"]))
+        rows = _acct_filter(data["sell"], flt)
+        tot = _acct_totals(rows)
+        audit = account_audit(c, me, data)
+    tpl = _ACCT_MACROS + _ACCT_HTML
+    return _Jinja(tpl, autoescape=True).render(
+        page=page, action=action, hidden=hidden, qs=qs, qs0=("?" + qs[1:]) if qs else "", sell=rows, buy=data["buy"], tot=tot,
+        detail=detail, lottos=lottos, draws_opt=draws_opt, pays=pays, bills=bills, bills_truncated=truncated, audit=audit,
+        flt=flt, flt_on=any(flt.values()), all_lottos=all_lottos, all_draws=all_draws,
+        export_url=export_url or (page + "/export" + (("?" + qs[1:]) if qs else "")), me_name=me["username"],
+        now=get_thai_time().strftime("%d/%m/%Y %H:%M"))
 
 
 # ============================================================ สำรอง / ส่งออก / นำเข้าฐานข้อมูล (แอดมินเท่านั้น)

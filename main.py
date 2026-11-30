@@ -2798,7 +2798,7 @@ async def mail_settings_save(request: Request):
 
 
 @app.get("/accounts", response_class=HTMLResponse)
-def accounts_page(user: str, draw: str = "บัญชี", cp: str = None, msg: str = None, error: str = None):
+def accounts_page(request: Request, user: str, draw: str = "บัญชี", cp: str = None, msg: str = None, error: str = None):
     try:
         with common.db() as conn:
             c = conn.cursor()
@@ -2806,8 +2806,22 @@ def accounts_page(user: str, draw: str = "บัญชี", cp: str = None, msg:
             if not me:
                 return RedirectResponse(url="/login", status_code=303)
             inner = common.render_accounts(c, me, "/accounts", "/accounts/action", {"user": user, "draw": draw}, cp=cp,
-                                           qs="&" + urlencode({"user": user, "draw": draw}))
+                                           qs="&" + urlencode({"user": user, "draw": draw}), flt=dict(request.query_params))
         return Template(LAYOUT).render(username=user, role=me["role"], draw_date=draw, content=inner, msg=msg, error=error, current_close_time=None)
+    except Exception as e: return route_error(e)
+
+
+@app.get("/accounts/export")
+def accounts_export(user: str):
+    try:
+        with common.db() as conn:
+            c = conn.cursor()
+            me = common.get_user(c, user)
+            if not me:
+                return RedirectResponse(url="/login", status_code=303)
+            data = common.account_export_csv(c, me)
+        fn = "accounts_" + common.get_thai_time().strftime("%Y%m%d_%H%M") + ".csv"
+        return Response(content=data, media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{fn}"'})
     except Exception as e: return route_error(e)
 
 
@@ -2815,18 +2829,21 @@ def accounts_page(user: str, draw: str = "บัญชี", cp: str = None, msg:
 async def accounts_action(request: Request):
     form = await request.form()
     user, draw = str(form.get("user", "")), str(form.get("draw", "บัญชี"))
-    cp = str(form.get("cp") or form.get("target") or "")
+    cp = str(form.get("cp") or "")
     try:
         with common.db() as conn:
             c = conn.cursor()
             me = common.get_user(c, user)
             if not me:
                 return RedirectResponse(url="/login", status_code=303)
-            if form.get("op") == "void":
+            op = form.get("op")
+            if op == "void":
                 try:
-                    ok, text = common.account_void(c, me, int(form.get("pay_id")))
+                    ok, text = common.account_void(c, me, int(form.get("pay_id")), str(form.get("reason", "")))
                 except (TypeError, ValueError):
                     ok, text = False, "ข้อมูลไม่ถูกต้อง"
+            elif op in ("clear", "clear_draw", "bulk"):
+                ok, text = common.account_clear(c, me, form)
             else:
                 ok, text = common.account_pay(c, me, form)
         q = {"user": user, "draw": draw, ("msg" if ok else "error"): text}
