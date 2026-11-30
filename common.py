@@ -12,6 +12,7 @@ common.py — โมดูลกลางที่ "ระบบหลัก" �
   ADMIN_USERNAME / ADMIN_PASSWORD (ไม่บังคับ) สร้างแอดมินเริ่มต้นเมื่อตาราง Users ว่าง
 """
 import base64
+from html import escape as html_escape
 import hashlib
 import hmac
 import json
@@ -736,7 +737,7 @@ def generate_bill_no(c, lotto_name, draw_date, t_type, t_id):
 
 # ============================================================ ยอดขายเรียลไทม์ (แอดมิน) + เจาะลึกตามสายงาน
 
-BUILD = "2026-11-30.2"      # หมายเลขรุ่นของ common.py (แสดงในหน้ายอดขายสดและ log ตอนสตาร์ต)
+BUILD = "2026-12-01.1"      # หมายเลขรุ่นของ common.py (แสดงในหน้ายอดขายสดและ log ตอนสตาร์ต)
 
 _SALES_COLS = "COALESCE(SUM(amount),0), COALESCE(SUM(discount),0), COALESCE(SUM(net),0), COUNT(DISTINCT bill_no), COUNT(*)"
 
@@ -3028,10 +3029,10 @@ def _d_campaign(c, q_c):
 
 
 def _d_default_plan():
-    return {"keep": 100.0, "budget": None, "caps": {}, "over": {}}
+    return {"keep": 100.0, "budget": None, "caps": {}, "over": {}, "pcts": {}, "cap_min": 50.0, "cap_step": 10.0}
 
 
-def dealer_plan_load(c, dealer, camp):
+def dealer_plan_load(c, dealer, camp):  # plan: keep, budget, caps, over, pcts
     c.execute("SELECT plan FROM DealerPlans WHERE dealer=%s AND lotto_name=%s AND draw_date=%s", (dealer["username"], camp["lotto_name"], camp["draw_date"]))
     r = c.fetchone()
     p = _d_default_plan()
@@ -3195,6 +3196,49 @@ def dealer_auto(st, keep_pct, budget):
     return out
 
 
+def dealer_avg_rate(st, t):
+    """อัตราจ่ายเฉลี่ยถ่วงน้ำหนักของ 'ลูกค้าจริง' ในหมวด (ยอดจ่ายรวม ÷ ยอดซื้อรวม) — ไม่มียอดใช้อัตราของบัญชีเจ้ามือ"""
+    amt = sum(v["amt"] for (n, tt), v in st["sold"].items() if tt == t)
+    pay = sum(v["pay"] for (n, tt), v in st["sold"].items() if tt == t)
+    if amt > 0 and pay > 0:
+        return pay / amt
+    return float(st["rates"][_D_RATE_KEY[t]] or 0)
+
+
+def dealer_safe_limit(st, t, pct):
+    """สูตร P+: ยอดรับสู้สูงสุดต่อเลข = (ยอดรับสุทธิรวมทั้งหมวด หลังหักส่วนลด × % ที่ยอมสู้) ÷ อัตราจ่ายเฉลี่ยของลูกค้า"""
+    net_t = sum(v["net"] for (n, tt), v in st["sold"].items() if tt == t)
+    rate = dealer_avg_rate(st, t)
+    return (net_t * float(pct) / 100.0 / rate) if rate > 0 else 0.0
+
+
+def dealer_pct_cap(st, t, pct, cmin=50.0, cstep=10.0):
+    """เพดานจากสูตร % แล้ว: ปัดลงเป็นขั้น cstep และไม่ต่ำกว่าเพดานขั้นต่ำ cmin"""
+    lim = dealer_safe_limit(st, t, pct)
+    if cstep and cstep > 0:
+        lim = math.floor(lim / cstep) * cstep
+    return round(max(lim, float(cmin or 0)), 2)
+
+
+def dealer_caps_from(st, get):
+    """อ่านเพดานต่อประเภทจากฟอร์ม/query: pct_<ประเภท> (แบบ Auto %) มาก่อน cap_<ประเภท> (แบบเลื่อนสไลด์)
+    cap_min/cap_step = เพดานขั้นต่ำต่อเลข / ขั้นปัดลง (ใช้กับเพดานที่มาจาก %)  คืน (caps, pcts, cmin, cstep)"""
+    cmin = _f(get("cap_min"), 50.0)
+    cstep = _f(get("cap_step"), 10.0)
+    cmin, cstep = max(cmin, 0.0), max(cstep, 0.0)
+    caps, pcts = {}, {}
+    for t in _D_TYPES:
+        pct = _f(get("pct_" + t))
+        if pct:
+            pct = min(pct, 100.0)
+            caps[t], pcts[t] = dealer_pct_cap(st, t, pct, cmin, cstep), pct
+        else:
+            v = _f(get("cap_" + t))
+            if v is not None:
+                caps[t] = v
+    return caps, pcts, cmin, cstep
+
+
 def dealer_spread(st, keep_pct, target_send):
     """สูตรกระจายเลข: ต้องการ 'ยอดส่งออกรวม' = target_send  ระบบหาเพดานจ่ายต่อเลข (ยอดสู้) ที่ทำให้ยอดส่งรวมใกล้เป้าที่สุด
     โดยลดเลขที่เสี่ยงสุดก่อน (ตัดยอดสูงสุดลงมาเสมอกัน) แทนการตีออกเท่ากันทุกเลข  คืน (over, budget, ยอดส่งจริง)"""
@@ -3262,7 +3306,7 @@ def dealer_plan_apply(c, me, form):
         return True, "ล้างแผนของงวดนี้แล้ว (ถือสู้ 100% ไม่ตีออก)"
     keep = _f(form.get("keep"), 100.0)
     plan["keep"] = min(max(keep, 0.0), 100.0)
-    plan["caps"] = {t: v for t in _D_TYPES for v in [_f(form.get("cap_" + t))] if v is not None}
+    plan["caps"], plan["pcts"], plan["cap_min"], plan["cap_step"] = dealer_caps_from(dealer_state(c, me, camp, f), form.get)
     budget = _f(form.get("budget"))
     plan["budget"] = budget
     if op == "spread":
@@ -3278,7 +3322,9 @@ def dealer_plan_apply(c, me, form):
             return False, "กรุณาใส่ยอดสู้ (จ่ายสูงสุดต่อเลข) ก่อนกด ใช้ค่านี้"
         st = dealer_state(c, me, camp, f)
         plan["over"] = dealer_auto(st, plan["keep"], budget)
-        msg = f"ตั้งค่าอั้นอัตโนมัติแล้ว: ปรับเพดาน {len(plan['over'])} รายการ (ยอดสู้ {budget:,.0f} · ถือสู้ {plan['keep']:g}%)"
+        worst = dealer_compute(st, plan)["tot"]["worst_profit"]
+        msg = (f"ตั้งเพดานทุกหมวดจากงบรวมแล้ว: ปรับ {len(plan['over'])} รายการ (ยอดสู้ {budget:,.0f} · ถือสู้ {plan['keep']:g}%) · "
+               f"กำไร/ขาดทุนเลวร้ายสุดตามแผนนี้ {worst:,.0f} บาท")
     else:
         plan["over"] = {}
         msg = f"บันทึกสัดส่วนถือสู้ {plan['keep']:g}% และเพดานต่อประเภทแล้ว"
@@ -3370,40 +3416,92 @@ _DEALER_HTML = """
   <div class="small text-muted mb-2">คำนวณจาก: ยอดสุทธิที่เก็บจากลูกค้า − ต้นทุนส่วนที่ตีออก (หักส่วนลดที่ได้จากบริษัท {{ "{:,.2f}".format(T.fwd_disc) }}) − ยอดจ่ายที่เจ้ามือต้องแบกถ้าเลขนั้นออก  ·
     <span class="pl">น้ำเงิน = ยังมีกำไร</span> · <span class="ls">แดง = เสี่ยงขาดทุน</span> · เลขจ่ายครึ่งคิดครึ่งอัตราแล้ว</div>
 
-  <div class="card shadow-sm mb-3" id="soldTables"><div class="card-header fw-bold d-flex flex-wrap gap-2 align-items-center">📋 ตารางสรุปยอดซื้อรายเลข (ตรวจสอบความถูกต้อง)
-      <span class="ms-auto small fw-normal">เรียง: <a href="?{{ sold_qs }}&sort=num">เลข</a> · <a href="?{{ sold_qs }}&sort=amt">ยอดมาก→น้อย</a></span>
+  <div class="card shadow-sm mb-3 border-success" id="bookSummary"><div class="card-header fw-bold bg-success text-white">📦 สมุดเจ้ามือ: รับเอง / ตัดส่งแล้ว / รอตัดส่ง</div>
+    <div class="card-body">
+      <div class="row g-2 mb-2 text-center">
+        <div class="col-4"><div class="border rounded p-2"><div class="small text-muted">รับเอง (ถือสู้)</div><b class="fs-5 text-primary">{{ "{:,.0f}".format(book.kept_total) }}</b></div></div>
+        <div class="col-4"><div class="border rounded p-2"><div class="small text-muted">ตัดส่งเจ้าแล้ว</div><b class="fs-5 text-success">{{ "{:,.0f}".format(book.sent_total) }}</b></div></div>
+        <div class="col-4"><div class="border rounded p-2"><div class="small text-muted">รอตัดส่ง (ถ้ากดตอนนี้)</div><b class="fs-5 text-danger">{{ "{:,.0f}".format(book.pend_total) }}</b></div></div>
+      </div>
+      <div class="row g-3">
+      {% for title, key, cls in [('📘 เลขที่เจ้ามือรับเองไว้', 'kept', 'primary'), ('✅ เลขที่ตัดส่งเจ้าไปแล้ว', 'sent', 'success'), ('📤 เลขที่จะตัดส่ง (ถ้ากด "สั่งตัดส่งเจ้า" ตามแผนที่แสดง)', 'pend', 'danger')] %}
+        <div class="col-12 col-xl-4"><div class="border border-{{ cls }} rounded h-100"><div class="p-1 px-2 fw-bold small text-{{ cls }}">{{ title }}</div>
+          <div class="p-2 small" style="max-height:260px;overflow:auto">
+          {% for g in book[key] %}<div class="mb-2"><div class="fw-bold">{{ g.type }} <span class="text-muted fw-normal">· {{ g.n }} เลข · รวม {{ "{:,.0f}".format(g.total) }}</span></div>
+            <div style="font-family:monospace;word-break:break-word">{{ g.text }}</div></div>
+          {% else %}<span class="text-muted">— ไม่มี —</span>{% endfor %}</div></div></div>
+      {% endfor %}
+      </div>
+      <div class="small text-muted mt-2">รูปแบบ <code>เลข=ยอด</code> (ตัวละกี่บาท) แยกตามประเภท · ยอดรับเอง/ตัดส่งเปลี่ยนตามแผนที่ตั้ง (ลองปรับ % สู้หรือแถบเพดานเพื่อดูตัวอย่างก่อนกดสั่งตัดส่ง)</div>
+      {% if fwd_bills %}<hr class="my-2"><div class="fw-bold small mb-1">🧾 บิลตัดส่งเจ้าที่ออกแล้ว ({{ fwd_bills|length }} ใบ)</div>
+      {% for fb in fwd_bills %}<details class="border rounded p-1 px-2 mb-1"><summary class="small"><b>{{ fb.bill_no }}</b> · {{ fb.ts }} · ยอด {{ "{:,.0f}".format(fb.amt) }} · สุทธิ {{ "{:,.2f}".format(fb.net) }}</summary>
+        {% for t_, rows_ in fb.by %}<div class="small mt-1"><b>{{ t_ }}</b>: <span style="font-family:monospace">{% for r in rows_ %}{{ r[0] }}={{ "%g"|format(r[1]) }} {% endfor %}</span></div>{% endfor %}</details>{% endfor %}{% endif %}
+    </div></div>
+
+  <script>
+  function _pf(){document.getElementById('planForm').submit();}
+  function pctChg(i){ if(document.getElementById('pct'+i).value){document.getElementById('cap'+i).value='';} _pf(); }
+  function capChg(i, fromRange){ if(fromRange){document.getElementById('cap'+i).value=document.getElementById('rg'+i).value;} document.getElementById('pct'+i).value=''; _pf(); }
+  function capClr(i){ document.getElementById('cap'+i).value=''; document.getElementById('pct'+i).value=''; _pf(); }
+  </script>
+  <div class="card shadow-sm mb-3" id="soldTables"><div class="card-header fw-bold d-flex flex-wrap gap-2 align-items-center">📋 วิเคราะห์ตามยอดซื้อจริง แยก 6 ประเภท
+      <span class="ms-auto small fw-normal">เรียง: <a href="?{{ sold_qs }}&sort=num">เลข</a> · <a href="?{{ sold_qs }}&sort=amt">ยอดมาก→น้อย</a> · <a href="?{{ sold_qs }}&sort=exp">จ่ายมากสุด</a> · <a href="?{{ sold_qs }}&sort=profit">เสี่ยงขาดทุนสุด</a></span>
       <button type="button" class="btn btn-sm btn-outline-dark" onclick="window.print()">🖨️ พิมพ์</button></div>
     <div class="card-body"><div class="row g-3">
     {% for t in sold_tables %}
-      <div class="col-6 col-lg-4 col-xl-2"><div class="border rounded">
-        <div class="bg-light p-1 px-2 fw-bold small d-flex justify-content-between"><span>{{ t.type }}</span><span>{{ t.rows|length }} เลข</span></div>
-        <div style="max-height:360px;overflow:auto"><table class="table table-sm table-striped mb-0 small">
-          <thead><tr><th>เลข</th><th class="text-end">ยอดซื้อ</th><th class="text-end">ส่งแล้ว</th></tr></thead><tbody>
-          {% for r in t.rows %}<tr><td class="fw-bold">{{ r.num }}</td><td class="text-end">{{ "{:,.0f}".format(r.amt) if r.amt == r.amt|int else "{:,.2f}".format(r.amt) }}</td>
-            <td class="text-end text-muted">{{ "{:,.0f}".format(r.fwd) if r.fwd else '' }}</td></tr>
-          {% else %}<tr><td colspan="3" class="text-center text-muted">ไม่มียอด</td></tr>{% endfor %}</tbody>
-          <tfoot><tr class="fw-bold"><td>รวม</td><td class="text-end">{{ "{:,.2f}".format(t.total) }}</td><td class="text-end">{{ "{:,.0f}".format(t.fwd) if t.fwd else '' }}</td></tr></tfoot></table></div>
+      <div class="col-12 col-xl-6"><div class="border rounded">
+        <div class="bg-light p-1 px-2 fw-bold small d-flex justify-content-between"><span>{{ t.type }}</span><span>{{ t.rows|length }} เลข · {{ "{:,.0f}".format(t.total) }} บาท</span></div>
+        {% if can_edit %}<div class="p-2 border-bottom small" style="background:#f8f9ff">
+          <div class="d-flex justify-content-between"><span>ยอดรับสุทธิหมวด <b>{{ "{:,.0f}".format(t.net) }}</b></span><span>อัตราจ่ายเฉลี่ยลูกค้า <b>{{ "%.2f"|format(t.rate) }}</b></span></div>
+          <div class="d-flex align-items-center gap-1 my-1"><span>สู้ %</span>
+            <input type="number" form="planForm" id="pct{{ t.idx }}" name="pct_{{ t.type }}" min="0" max="100" step="any" value="{{ '%g'|format(t.pct) if t.pct else '' }}" placeholder="Auto" class="form-control form-control-sm" style="width:78px"
+              onchange="pctChg({{ t.idx }})">
+            <span class="text-muted">→ รับสู้ได้สูงสุด/เลข</span><b>{{ ("{:,.2f}".format(t.limit) if t.limit < 100 else "{:,.0f}".format(t.limit)) if t.limit is not none else '—' }}</b></div>
+          <div class="d-flex align-items-center gap-1"><span>เพดาน/เลข</span>
+            <input type="range" id="rg{{ t.idx }}" min="0" max="{{ t.smax }}" step="{{ t.sstep }}" value="{{ (t.cap if t.cap is not none else t.smax)|int }}" class="form-range flex-grow-1"
+              oninput="document.getElementById('cap{{ t.idx }}').value=this.value" onchange="capChg({{ t.idx }}, true)">
+            <input type="number" form="planForm" id="cap{{ t.idx }}" name="cap_{{ t.type }}" min="0" step="any" value="{{ '%g'|format(t.cap) if (t.cap is not none and not t.pct) else '' }}" placeholder="ไม่จำกัด" class="form-control form-control-sm" style="width:88px" onchange="capChg({{ t.idx }}, false)">
+            <button type="button" class="btn btn-sm btn-outline-secondary py-0" title="ไม่จำกัด" onclick="capClr({{ t.idx }})">∞</button></div>
+        </div>{% endif %}
+        <div style="max-height:340px;overflow:auto"><table class="table table-sm table-striped mb-0 small text-end">
+          <thead class="table-dark" style="position:sticky;top:0"><tr><th class="text-center">เลข</th><th>ยอดซื้อ</th><th>เก็บเอง</th><th>ตีออก</th><th>จ่ายถ้าถูก</th><th>กำไร/ขาดทุน</th><th title="กำไร/ขาดทุนรวมทุกประเภท ถ้าเลขนี้ออกรางวัล (กรณีเลวร้ายสุด)">รวมทุกประเภท<br>ถ้าเลขนี้ออก</th></tr></thead><tbody>
+          {% for r in t.rows %}<tr><td class="fw-bold text-center">{{ r.num }}</td><td>{{ "{:,.0f}".format(r.amt) }}</td><td>{{ "{:,.0f}".format(r.kept) }}</td>
+            <td class="text-warning">{{ "{:,.0f}".format(r.fwd) if r.fwd else '' }}</td><td>{{ "{:,.0f}".format(r.exp) }}</td>
+            <td class="{{ 'pl' if r.profit >= 0 else 'ls' }}">{{ "{:,.0f}".format(r.profit) }}</td>
+            <td class="{{ 'pl' if r.cprofit >= 0 else 'ls' }}" title="เลขที่ออกที่เลวร้ายสุด: {{ r.cnum }}">{{ "{:,.0f}".format(r.cprofit) }}{% if r.cnum != r.num %}<div class="text-muted" style="font-size:.7rem">เมื่อออก {{ r.cnum }}</div>{% endif %}</td></tr>
+          {% else %}<tr><td colspan="7" class="text-center text-muted">ไม่มียอด</td></tr>{% endfor %}</tbody>
+          <tfoot><tr class="fw-bold"><td class="text-center">รวม</td><td>{{ "{:,.2f}".format(t.total) }}</td><td>{{ "{:,.0f}".format(t.kept) }}</td><td>{{ "{:,.0f}".format(t.fwd) }}</td><td></td><td></td><td></td></tr></tfoot></table></div>
       </div></div>
     {% endfor %}
     </div>
-    <div class="small text-muted mt-2">ยอดซื้อ = ยอดที่ลูกค้าซื้อก่อนหักส่วนลด · รวมทุกประเภท {{ "{:,.2f}".format(sold_grand) }} บาท (ต้องตรงกับ "ยอดซื้อจากลูกค้า" ด้านบน)</div></div></div>
+    <div class="small text-muted mt-2">แสดงเฉพาะเลขที่ซื้อจริง · <b>จ่ายถ้าถูก</b> = ยอดที่เจ้ามือต้องจ่ายสุทธิ (หลังหักส่วนที่ตีออก) ถ้าเลขนี้ถูกในประเภทนี้อย่างเดียว · <b>กำไร/ขาดทุน</b> = กำไรสุทธิทั้งงวดถ้าเกิดเหตุนั้น (สีน้ำเงิน=ยังกำไร, แดง=ขาดทุน) · รวมทุกประเภท {{ "{:,.2f}".format(sold_grand) }} บาท (ต้องตรง "ยอดซื้อจากลูกค้า")<br>
+      การถูกรางวัลจริงเกิดหลายประเภทพร้อมกัน (เช่น 123 ถูก 3ตัวตรง+2ตัวบน 23+วิ่ง) — ดูผลรวมทุกประเภทต่อเลขที่ออกได้ในส่วน "วิเคราะห์รวมตามเลขที่ออก" ด้านล่าง</div></div></div>
+
   {% if can_edit %}
   <form method="POST" action="{{ keyin_action }}" class="card shadow-sm p-3 mb-3 border-warning">
     {% for k, v in hidden.items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}<input type="hidden" name="c" value="{{ cur }}">
-    <h5 class="fw-bold">⚡ คีย์โพยให้ลูกค้า (งวดที่เลือกด้านบน)</h5>
+    <h5 class="fw-bold">⚡ คีย์โพยเข้า <span class="badge bg-success">🎯 สมุดเจ้ามือรายย่อย ของ {{ dealer }}</span> <span class="small text-muted fw-normal">(งวดที่เลือกด้านบน)</span></h5>
+    <div class="small text-muted mb-1">โพยที่คีย์ตรงนี้ <b>เข้าสมุดเจ้ามือเสมอ</b> (นับในยอดรับ/ตัดส่งด้านล่าง) · ไม่ต้องเลือกลูกค้าก็ได้ — ระบบเก็บเป็น "{{ default_customer }}"</div>
     <div class="row g-2">
       <div class="col-md-3"><label class="form-label small fw-bold mb-0">ลูกค้า</label>
-        <select name="customer_id" class="form-select" required><option value="">— เลือกลูกค้า —</option>{% for u in customers %}<option value="{{ u.id }}">{{ u.name }}</option>{% endfor %}</select></div>
+        <select name="customer_id" class="form-select"><option value="">— ไม่ระบุลูกค้า (เข้าสมุดเจ้ามือ) —</option>{% for u in customers %}<option value="{{ u.id }}">{{ u.name }}</option>{% endfor %}</select></div>
       <div class="col-md-9"><label class="form-label small fw-bold mb-0">โพย (เลข=บน*ล่าง · คั่นด้วย , หรือขึ้นบรรทัดใหม่ · เช่น <code>14,41=10*10</code> / <code>123=50</code> / <code>456=0*50</code>)</label>
         <textarea name="quick_text" id="quickText" rows="3" class="form-control" style="font-family:monospace" placeholder="14,41=10*10&#10;123=100&#10;456=0*50"></textarea></div>
     </div>
     <div class="d-flex flex-wrap gap-2 mt-2 align-items-center">
       <button name="op" value="bill" class="btn btn-warning fw-bold" onclick="return confirm('ออกบิลทันที?')">🧾 ออกบิลทันที</button>
       <button name="op" value="draft" class="btn btn-outline-secondary">➕ เพิ่มเป็นโพยร่าง (ไปออกบิลทีหลัง)</button>
-      <span class="small text-muted">ตรวจเลขอั้น/จ่ายครึ่ง/เพดานรับรายเลข/เครดิต/เวลาปิดรับเหมือนหน้าบันทึกโพย · {% if not customers %}ยังไม่มีลูกค้า — เพิ่มที่เมนูจัดการลูกค้าก่อน{% endif %}</span>
+      <span class="small text-muted">ตรวจเลขอั้น/จ่ายครึ่ง/เพดานรับรายเลข/เครดิต/เวลาปิดรับเหมือนหน้าบันทึกโพย · {% if not customers %}ยังไม่มีลูกค้าที่ตั้งชื่อไว้ — เพิ่มที่เมนูจัดการลูกค้า (หรือคีย์โดยไม่ระบุชื่อได้เลย){% endif %}</span>
     </div>
     {{ import_html|safe }}
   </form>
+  <div class="card shadow-sm mb-3"><div class="card-header fw-bold d-flex justify-content-between"><span>🧾 บิลล่าสุดในสมุดเจ้ามือ (งวดนี้)</span><span class="small fw-normal text-muted">{{ recent_bills|length }} ใบล่าสุด</span></div>
+    <div class="card-body py-2">
+    {% for b in recent_bills %}<details class="border rounded p-1 px-2 mb-1" {{ 'open' if loop.first }}><summary class="small"><b>{{ b.bill_no }}</b> · {{ b.ts }} · {{ b.cust }} · {{ b.cnt }} รายการ · ยอด {{ "{:,.0f}".format(b.amt) }} · สุทธิ {{ "{:,.2f}".format(b.net) }}</summary>
+      <table class="table table-sm table-bordered text-center mb-1 mt-1 small" style="max-width:520px"><thead class="table-light"><tr><th>เลข</th><th>ประเภท</th><th>ยอด</th><th>สถานะ</th></tr></thead><tbody>
+      {% for l in b.lines %}<tr><td class="fw-bold">{{ l.num }}</td><td>{{ l.type }}</td><td>{{ "{:,.0f}".format(l.amt) }}</td><td>{{ l.st }}</td></tr>{% endfor %}</tbody></table></details>
+    {% else %}<span class="text-muted small">ยังไม่มีบิลในสมุดเจ้ามือของงวดนี้</span>{% endfor %}
+    </div></div>
   <form method="GET" action="{{ page }}" class="card shadow-sm p-3 mb-3 border-primary" id="planForm">
     {% for k, v in hidden.items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
     <input type="hidden" name="c" value="{{ cur }}"><input type="hidden" name="preview" value="1">
@@ -3415,13 +3513,20 @@ _DEALER_HTML = """
       <div class="col-md-4"><label class="form-label small fw-bold mb-0">ยอดสู้: จ่ายสุทธิสูงสุดต่อเลขที่ออก (บาท)</label>
         <input type="number" min="0" step="any" name="budget" value="{{ ('%g'|format(plan.budget)) if plan.budget else '' }}" class="form-control" placeholder="เช่น 30000" onchange="this.form.submit()">
         <input type="range" min="0" max="{{ slider_max }}" step="{{ slider_step }}" value="{{ plan.budget or 0 }}" class="form-range mt-1" oninput="this.form.budget.value=this.value" onchange="this.form.submit()"></div>
-      <div class="col-md-4"><div class="small text-muted">ปรับ 2 ช่องนี้แล้วระบบแสดงผลตัวอย่างทันที ถ้าพอใจกด "ใช้ค่านี้" เพื่อบันทึกเพดานอัตโนมัติ</div></div>
+      <div class="col-md-4"><div class="small text-muted">ปรับ 2 ช่องนี้แล้วระบบแสดงผลตัวอย่างทันที (ป้ายเลวร้ายสุดข้างปุ่มอัปเดตตาม) ถ้าพอใจกด "ตั้งเพดานทุกหมวดจากงบรวม" เพื่อบันทึก</div></div>
     </div>
-    <div class="row g-2 mt-2">{% for t in types %}<div class="col-6 col-md-2"><label class="small mb-0">เพดาน {{ t }}/เลข</label>
-      <input type="number" min="0" step="any" name="cap_{{ t }}" value="{{ plan.caps.get(t, '') }}" class="form-control form-control-sm" placeholder="ไม่จำกัด"></div>{% endfor %}</div>
+    <div class="row g-2 mt-1 align-items-end">
+      <div class="col-6 col-md-3"><label class="form-label small fw-bold mb-0">เพดานขั้นต่ำต่อเลข (บาท)</label>
+        <input type="number" min="0" step="any" name="cap_min" value="{{ '%g'|format(plan.cap_min if plan.cap_min is not none else 50) }}" class="form-control form-control-sm" onchange="this.form.submit()"></div>
+      <div class="col-6 col-md-3"><label class="form-label small fw-bold mb-0">ปัดเพดานลงเป็นขั้น (บาท)</label>
+        <input type="number" min="0" step="any" name="cap_step" value="{{ '%g'|format(plan.cap_step if plan.cap_step is not none else 10) }}" class="form-control form-control-sm" onchange="this.form.submit()"></div>
+      <div class="col-md-6 small text-muted">ใช้กับเพดานที่มาจาก "สู้ %": ไม่ให้ต่ำกว่าขั้นต่ำ (ช่วงต้นงวดยอดน้อยจะไม่ตีออกเกือบหมด) และปัดเป็นเลขกลม · ยอดรับสุทธิเปลี่ยนตามยอดขายที่เข้ามา — <b>กดคำนวณ/บันทึกใหม่ช่วงใกล้ปิดรับ</b></div>
+    </div>
+    <div class="small text-muted mt-2">เพดานรายประเภทและ % สู้ ตั้งได้ที่แถบเลื่อนในตาราง "วิเคราะห์ตามยอดซื้อจริง" ด้านบน (ปรับแล้วระบบวิเคราะห์ใหม่ทันที — กดบันทึกด้านล่างเมื่อพอใจ)</div>
     <div class="d-flex flex-wrap gap-2 mt-3">
       <button class="btn btn-outline-primary fw-bold">👁️ ดูตัวอย่าง</button>
-      <button formmethod="POST" formaction="{{ plan_action }}" name="op" value="auto" class="btn btn-success fw-bold">✅ ใช้ค่านี้ (ตั้งอั้นอัตโนมัติ)</button>
+      <button formmethod="POST" formaction="{{ plan_action }}" name="op" value="auto" class="btn btn-success fw-bold">✅ ตั้งเพดานทุกหมวดจากงบรวม (ใช้ค่านี้)</button>
+      <span class="badge {{ 'bg-success' if T.worst_profit >= 0 else 'bg-danger' }} fs-6" title="กำไร/ขาดทุนเลวร้ายสุด (ฝั่งบน+ล่าง) ตามแผนที่แสดงอยู่ตอนนี้">เลวร้ายสุดตอนนี้: {{ "{:,.0f}".format(T.worst_profit) }}</span>
       <span class="input-group" style="max-width:360px"><input type="number" min="0" step="any" name="target_send" class="form-control" placeholder="ยอดส่งออกเพิ่มที่ต้องการ (บาท)">
         <button formmethod="POST" formaction="{{ plan_action }}" name="op" value="spread" class="btn btn-info fw-bold" title="ลดเลขที่เสี่ยงสุดก่อน จนยอดส่งออกรวมได้ตามเป้า">⚖️ กระจายเลข</button></span>
       <button formmethod="POST" formaction="{{ plan_action }}" name="op" value="caps" class="btn btn-outline-success fw-bold">💾 บันทึกเฉพาะ % และเพดานต่อประเภท</button>
@@ -3484,16 +3589,17 @@ _DEALER_HTML = """
     </form></div></details>
   {% endif %}
 
+  <details class="mb-3"><summary class="fw-bold fs-6 mb-2" style="cursor:pointer">🎲 วิเคราะห์รวมตามเลขที่ออก (ผลรวมทุกประเภทพร้อมกัน) — กดเพื่อเปิด</summary>
   <div class="row g-3">
     <div class="col-lg-7"><h6 class="fw-bold">ฝั่งบน (3 ตัวตรง/โต๊ด · 2 ตัวบน · วิ่งบน) — วิเคราะห์ "ถ้าออกเลขนี้" 000–999</h6>
-      <div class="alert alert-secondary py-1 px-2 small mb-1">ตารางนี้ไม่ใช่รายการที่ลูกค้าซื้อ แต่คือ <b>เลขที่อาจออกรางวัล</b> แต่ละเลข พร้อมยอดซื้อที่จะถูกรางวัล <u>ถ้าเลขนี้ออก</u> (รวม 3ตัวตรง/โต๊ด, 2ตัวบน และเลขวิ่งที่อยู่ในเลขนั้น เช่น ซื้อวิ่งบน 0 จะไปอยู่ในทุกเลขที่มีหลัก 0) · ดูรายการที่ซื้อจริงในตาราง 📋 ยอดซื้อรายเลข ด้านบน · ตารางแสดงเฉพาะเลขที่มียอด</div>
+      <div class="alert alert-secondary py-1 px-2 small mb-1">ตารางนี้ไม่ใช่รายการที่ลูกค้าซื้อ แต่คือ <b>เลขที่อาจออกรางวัล</b> แต่ละเลข พร้อมยอดซื้อที่จะถูกรางวัล <u>ถ้าเลขนี้ออก</u> (รวม 3ตัวตรง/โต๊ด, 2ตัวบน และเลขวิ่งที่อยู่ในเลขนั้น เช่น ซื้อ 2ตัวบน 02 = 550 จะไปอยู่ในเลข 002, 102, 202 ... 902 ทุกตัวที่ลงท้ายด้วย 02) · ดูรายการที่ซื้อจริงในตาราง 📋 ยอดซื้อรายเลข ด้านบน · ตารางแสดงเฉพาะเลขที่มียอด</div>
       {{ table(data.tops)|safe }}</div>
     <div class="col-lg-5"><h6 class="fw-bold">ฝั่งล่าง (2 ตัวล่าง · วิ่งล่าง) — "ถ้าออกเลขนี้" 00–99</h6>{{ table(data.bots)|safe }}
       <h6 class="fw-bold mt-3">📊 เลขยอดซื้อสูงสุด 15 อันดับ (ฝั่งบน)</h6>
       {% for x in chart %}<div class="d-flex align-items-center gap-2 small mb-1"><span style="width:38px"><b>{{ x.num }}</b></span>
         <div class="barwrap flex-grow-1"><div class="bar" style="width:{{ x.pct }}%"></div></div><span style="width:90px" class="text-end">{{ "{:,.0f}".format(x.amt) }}</span></div>
       {% else %}<div class="text-muted small">ยังไม่มียอดซื้อ</div>{% endfor %}</div>
-  </div>
+  </div></details>
   {% endif %}
 </div>
 """
@@ -3527,11 +3633,11 @@ def render_dealer(c, me, page, hidden, qs, q, urls):
         base["note"] = ("ยังไม่มีผู้ใช้ที่ได้รับสิทธิ์เจ้ามือรายย่อย — แอดมินเปิดสิทธิ์ได้ที่แผง ⚙️ ด้านบน" if is_admin else
                         "บัญชีของคุณยังไม่ได้รับสิทธิ์เจ้ามือรายย่อย กรุณาติดต่อแอดมิน")
         return _Jinja(_DEALER_HTML, autoescape=True).render(**base, table=lambda r: "", plan=_d_default_plan(), chart=[], sort="num", show_all=False,
-                                                            preview=False, summary_url="", plan_action="", fwd_action="", slider_max=0, slider_step=1000, send_saved=0, send_action="", blocks=[], caps=[], block_action="", customers=[], keyin_action="", import_html="", sold_tables=[], sold_grand=0, sold_qs="")
+                                                            preview=False, summary_url="", plan_action="", fwd_action="", slider_max=0, slider_step=1000, send_saved=0, send_action="", blocks=[], caps=[], block_action="", customers=[], keyin_action="", import_html="", default_customer="", recent_bills=[], fwd_bills=[], book=None, sold_tables=[], sold_grand=0, sold_qs="")
     if not camp:
         base["note"] = "ยังไม่มีงวดหวย"
         return _Jinja(_DEALER_HTML, autoescape=True).render(**base, table=lambda r: "", plan=_d_default_plan(), chart=[], sort="num", show_all=False,
-                                                            preview=False, summary_url="", plan_action="", fwd_action="", slider_max=0, slider_step=1000, send_saved=0, send_action="", blocks=[], caps=[], block_action="", customers=[], keyin_action="", import_html="", sold_tables=[], sold_grand=0, sold_qs="")
+                                                            preview=False, summary_url="", plan_action="", fwd_action="", slider_max=0, slider_step=1000, send_saved=0, send_action="", blocks=[], caps=[], block_action="", customers=[], keyin_action="", import_html="", default_customer="", recent_bills=[], fwd_bills=[], book=None, sold_tables=[], sold_grand=0, sold_qs="")
     plan = dealer_plan_load(c, dealer, camp)
     st = dealer_state(c, dealer, camp, cur)
     send_saved = dealer_compute(st, plan)["tot"]["send"]
@@ -3539,7 +3645,7 @@ def render_dealer(c, me, page, hidden, qs, q, urls):
     if preview:
         k, b = _f(q.get("keep"), plan["keep"]), _f(q.get("budget"))
         plan = dict(plan, keep=min(k, 100.0), budget=b, over=dealer_auto(st, min(k, 100.0), b) if b else {})
-        plan["caps"] = {t: v for t in _D_TYPES for v in [_f(q.get("cap_" + t))] if v is not None}
+        plan["caps"], plan["pcts"], plan["cap_min"], plan["cap_step"] = dealer_caps_from(st, q.get)
     data = dealer_compute(st, plan)
     sort, show_all = q.get("sort", "num"), bool(q.get("all"))
     keyf = {"num": lambda x: x["num"], "amt": lambda x: -x["amt"], "exp": lambda x: -x["exp"], "profit": lambda x: x["profit"]}.get(sort, lambda x: x["num"])
@@ -3549,11 +3655,84 @@ def render_dealer(c, me, page, hidden, qs, q, urls):
     def table(rows):
         rs = sorted(rows, key=keyf)
         return tbl.render(rows=rs if show_all else rs[:LIM], more=(not show_all and len(rs) > LIM), total=len(rs))
+    # --- บิลล่าสุดในสมุดเจ้ามือ / บิลตัดส่ง / สรุปรับเอง-ส่ง
+    where_b, wargs_b = _sales_filter(c, cur)
+    recent_bills, fwd_bills = [], []
+    c.execute("SELECT bill_no, MIN(timestamp), MAX(customer_name), COUNT(*), COALESCE(SUM(amount),0), COALESCE(SUM(net),0), MAX(id) FROM Transactions "
+              "WHERE username=%s AND COALESCE(customer_type,'Customer')='Customer'" + where_b + " GROUP BY bill_no ORDER BY MAX(id) DESC LIMIT 8", (dealer["username"], *wargs_b))
+    for bn, ts, cn, cnt, amt, net, _mx in c.fetchall():
+        c.execute("SELECT num, type, amount, status FROM Transactions WHERE bill_no=%s ORDER BY id", (bn,))
+        recent_bills.append({"bill_no": bn, "ts": ts, "cust": cn, "cnt": cnt, "amt": float(amt), "net": float(net),
+                             "lines": [{"num": r[0], "type": r[1], "amt": float(r[2]), "st": r[3]} for r in c.fetchall()]})
+    c.execute("SELECT bill_no, created_at, total_amount, total_net FROM DealerForwards WHERE dealer=%s AND lotto_name=%s AND draw_date=%s ORDER BY id DESC LIMIT 20",
+              (dealer["username"], camp["lotto_name"], camp["draw_date"]))
+    for bn, ts, ta, tn in c.fetchall():
+        c.execute("SELECT type, num, SUM(amount) FROM Transactions WHERE bill_no=%s GROUP BY type, num ORDER BY type, num", (bn,))
+        by = {}
+        for t_, n_, a_ in c.fetchall():
+            by.setdefault(t_, []).append((n_, float(a_)))
+        fwd_bills.append({"bill_no": bn, "ts": ts, "amt": float(ta or 0), "net": float(tn or 0), "by": [(t_, by[t_]) for t_ in _D_TYPES if t_ in by]})
+    kept_by, pend_by, sent_by = {}, {}, {}
+    for (n_, t_), v in data["items"].items():
+        if v["kept"] > 0:
+            kept_by.setdefault(t_, []).append((n_, v["kept"]))
+        if v["send"] > 0.004:
+            pend_by.setdefault(t_, []).append((n_, v["send"]))
+    for (n_, t_), v in st["fwd"].items():
+        if v["amt"] > 0:
+            sent_by.setdefault(t_, []).append((n_, v["amt"]))
+
+    def _pack(dct):
+        out = []
+        for t_ in _D_TYPES:
+            rows_ = sorted(dct.get(t_, []), key=lambda r: (-r[1], r[0]))
+            if rows_:
+                out.append({"type": t_, "n": len(rows_), "total": sum(r[1] for r in rows_), "rows": rows_,
+                            "text": " ".join(f"{r[0]}={r[1]:g}" for r in sorted(rows_))})
+        return out
+    book = {"kept": _pack(kept_by), "pend": _pack(pend_by), "sent": _pack(sent_by),
+            "kept_total": sum(r[1] for v in kept_by.values() for r in v), "pend_total": sum(r[1] for v in pend_by.values() for r in v),
+            "sent_total": sum(r[1] for v in sent_by.values() for r in v)}
     sold_tables = []
+    base_p = data["tot"]["base"]
+    tmap = {x["num"]: x["exp"] for x in data["tops"]}
+    bmap = {x["num"]: x["exp"] for x in data["bots"]}
+    top_all = list(tmap.items())
+    bot_all = list(bmap.items())
+
+    def combined(n, t):
+        """(exp รวมทุกประเภท ถ้าเลขนี้ออก — เลวร้ายสุดของผลที่เป็นไปได้, เลขที่ออกที่เลวร้ายสุด)"""
+        if t == "3ตัวตรง":
+            return tmap.get(n, 0.0), n
+        if t == "3ตัวโต๊ด":
+            cands = {"".join(p) for p in itertools.permutations(n)}
+            return max(((tmap.get(x, 0.0), x) for x in cands))
+        if t == "2ตัวบน":
+            return max(((tmap.get(f"{h}{n}", 0.0), f"{h}{n}") for h in range(10)))
+        if t == "2ตัวล่าง":
+            return bmap.get(n, 0.0), n
+        pool = top_all if t == "วิ่งบน" else bot_all
+        best = max(((e, x) for x, e in pool if n in x), default=(0.0, n))
+        return best
+    skey = {"amt": lambda r: (-r["amt"], r["num"]), "exp": lambda r: (-r["exp"], r["num"]), "profit": lambda r: (r["profit"], r["num"])}.get(sort, lambda r: r["num"])
     for t in _D_TYPES:
-        rs = [{"num": n, "amt": v["amt"], "fwd": st["fwd"].get((n, t), {}).get("amt", 0.0)} for (n, tt), v in st["sold"].items() if tt == t and v["amt"] > 0]
-        rs.sort(key=(lambda r: (-r["amt"], r["num"])) if sort == "amt" else (lambda r: r["num"]))
-        sold_tables.append({"type": t, "rows": rs, "total": sum(r["amt"] for r in rs), "fwd": sum(r["fwd"] for r in rs)})
+        rs = []
+        for (n, tt), v in data["items"].items():
+            if tt != t or not (v["amt"] > 0 or v["fwd"] > 0):
+                continue
+            ce, cn = combined(n, t)
+            rs.append({"num": n, "amt": v["amt"], "kept": v["kept"], "fwd": v["fwd"], "exp": v["exp"], "profit": base_p - v["exp"],
+                       "cprofit": base_p - ce, "cnum": cn})
+        rs.sort(key=skey)
+        rate = dealer_avg_rate(st, t)
+        net_t = sum(v["net"] for (n, tt), v in st["sold"].items() if tt == t)
+        smax = max([r["amt"] for r in rs] + [1.0])
+        sstep = 1 if smax <= 1000 else (10 if smax <= 20000 else 100)
+        pct = plan.get("pcts", {}).get(t)
+        sold_tables.append({"type": t, "rows": rs, "total": sum(r["amt"] for r in rs), "kept": sum(r["kept"] for r in rs), "fwd": sum(r["fwd"] for r in rs),
+                            "net": net_t, "rate": rate, "pct": pct,
+                            "limit": dealer_pct_cap(st, t, pct, plan.get("cap_min", 50.0), plan.get("cap_step", 10.0)) if pct else None,
+                            "cap": plan.get("caps", {}).get(t), "smax": int(math.ceil(smax / sstep) * sstep), "sstep": sstep, "idx": len(sold_tables)})
     top15 = sorted(data["tops"], key=lambda x: -x["amt"])[:15]
     mx = max((x["amt"] for x in top15), default=0) or 1
     est = max(data["tot"]["sales"], 1)
@@ -3561,7 +3740,7 @@ def render_dealer(c, me, page, hidden, qs, q, urls):
     slider_max = int(max(100000, est) // step * step)
     return _Jinja(_DEALER_HTML, autoescape=True).render(
         **{**base, "data": data, "can_edit": dealer["id"] == me["id"], "plan": plan, "preview": preview, "sort": sort, "show_all": show_all, "table": table,
-           "chart": [{"num": x["num"], "amt": x["amt"], "pct": round(x["amt"] / mx * 100)} for x in top15], "plan_action": urls["plan"], "fwd_action": urls["forward"], "send_action": urls.get("send", ""), "block_action": urls.get("block", ""), "keyin_action": urls.get("keyin", ""), "sold_tables": sold_tables, "sold_grand": sum(t["total"] for t in sold_tables), "sold_qs": "c=" + quote(cur) + "&d=" + quote(dealer["username"]) + qs, "customers": dealer_customers(c, dealer), "import_html": import_widget(urls.get("import", "/import-extract")), "blocks": dealer_blocks_list(c, dealer, camp), "caps": dealer_caps_list(c, dealer, camp),
+           "chart": [{"num": x["num"], "amt": x["amt"], "pct": round(x["amt"] / mx * 100)} for x in top15], "plan_action": urls["plan"], "fwd_action": urls["forward"], "send_action": urls.get("send", ""), "block_action": urls.get("block", ""), "keyin_action": urls.get("keyin", ""), "sold_tables": sold_tables, "sold_grand": sum(t["total"] for t in sold_tables), "sold_qs": "c=" + quote(cur) + "&d=" + quote(dealer["username"]) + qs, "customers": dealer_customers(c, dealer), "default_customer": DEALER_DEFAULT_CUSTOMER, "recent_bills": recent_bills, "fwd_bills": fwd_bills, "book": book, "import_html": import_widget(urls.get("import", "/import-extract")), "blocks": dealer_blocks_list(c, dealer, camp), "caps": dealer_caps_list(c, dealer, camp),
            "summary_url": f"{urls['summary']}?c={quote(cur)}&d={quote(dealer['username'])}{qs}", "slider_max": slider_max, "slider_step": step, "send_saved": send_saved})
 
 
@@ -3952,6 +4131,19 @@ def import_widget(url):
     return _IMPORT_JS.replace("__URL__", url)
 
 
+DEALER_DEFAULT_CUSTOMER = "ลูกค้าทั่วไป (ไม่ระบุชื่อ)"
+
+
+def dealer_default_customer(c, me):
+    """ลูกค้าตั้งต้นของเจ้ามือ สำหรับโพยที่คีย์โดยไม่เลือกชื่อ (สร้างอัตโนมัติครั้งแรก) — โพยเข้าสมุดเจ้ามือเหมือนลูกค้าทั่วไป"""
+    c.execute("SELECT id, name FROM Customers WHERE owner_username=%s AND name=%s ORDER BY id LIMIT 1", (me["username"], DEALER_DEFAULT_CUSTOMER))
+    r = c.fetchone()
+    if r:
+        return r
+    c.execute("INSERT INTO Customers (name, owner_username) VALUES (%s,%s) RETURNING id", (DEALER_DEFAULT_CUSTOMER, me["username"]))
+    return (c.fetchone()[0], DEALER_DEFAULT_CUSTOMER)
+
+
 def dealer_keyin(c, me, form):
     """คีย์โพยให้ลูกค้าของเจ้ามือจากหน้าเจ้ามือ: op=draft (เข้าโพยร่าง) | bill (ออกบิลทันที) — ตรวจเลขอั้น/เพดาน/เครดิต/เวลาปิดรับเหมือนหน้าบันทึกโพย"""
     if not is_dealer(c, me["id"]):
@@ -3963,12 +4155,15 @@ def dealer_keyin(c, me, form):
     if not ok:
         return False, reason
     cid = str(form.get("customer_id", "")).strip()
-    if not cid.isdigit():
-        return False, "กรุณาเลือกลูกค้า"
-    c.execute("SELECT id, name FROM Customers WHERE id=%s AND owner_username=%s", (int(cid), me["username"]))
-    cust = c.fetchone()
-    if not cust:
-        return False, "ไม่พบลูกค้ารายนี้ในสายของคุณ"
+    if not cid:
+        cust = dealer_default_customer(c, me)
+    elif not cid.isdigit():
+        return False, "ลูกค้าไม่ถูกต้อง"
+    else:
+        c.execute("SELECT id, name FROM Customers WHERE id=%s AND owner_username=%s", (int(cid), me["username"]))
+        cust = c.fetchone()
+        if not cust:
+            return False, "ไม่พบลูกค้ารายนี้ในสายของคุณ"
     entries, errors = parse_quick(str(form.get("quick_text", ""))[:200000])
     if not entries:
         return False, " | ".join(errors[:5]) or "ไม่พบรายการที่อ่านได้ (รูปแบบ: เลข=บน*ล่าง เช่น 14,41=10*10)"
@@ -3992,7 +4187,7 @@ def dealer_keyin(c, me, form):
     if str(form.get("op", "draft")) != "bill":
         c.executemany("INSERT INTO TempDraft (username, customer_id, customer_type, num, amt_teng, type, payout_rate, discount, net, status, lotto_name, draw_date) "
                       "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", rows)
-        return True, f"เพิ่มลงโพยร่างของ {cust[1]} แล้ว {len(rows)} รายการ (สุทธิ {total_net:,.2f}) — ไปออกบิลที่หน้าบันทึกโพย" + warn
+        return True, f"เพิ่มลงโพยร่างของ {cust[1]} (สมุดเจ้ามือ) แล้ว {len(rows)} รายการ (สุทธิ {total_net:,.2f}) — ไปออกบิลที่หน้าบันทึกโพย" + warn
     over = dealer_cap_check(c, me["username"], camp["lotto_name"], camp["draw_date"], [(None, r[3], r[5], r[4]) for r in rows])
     if over:
         return False, "เกินเพดานรับรายเลข ไม่ได้ออกบิล: " + " | ".join(over)[:300]
@@ -4006,11 +4201,24 @@ def dealer_keyin(c, me, form):
     c.executemany("INSERT INTO Transactions (draw_date, timestamp, username, customer_id, customer_name, customer_type, bill_no, num, type, amount, status, discount, net, payout_rate, lotto_name) "
                   "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                   [(camp["draw_date"], ts, me["username"], cust[0], cust[1], "Customer", bill_no, r[3], r[5], r[4], r[9], r[7], r[8], r[6], camp["lotto_name"]) for r in rows])
-    return True, f"ออกบิล {bill_no} ให้ {cust[1]} แล้ว {len(rows)} รายการ ยอดสุทธิ {total_net:,.2f} บาท" + warn
+    return True, f"บันทึกเข้าสมุดเจ้ามือแล้ว — บิล {bill_no} ({cust[1]}) {len(rows)} รายการ ยอดสุทธิ {total_net:,.2f} บาท · ดูบิลได้ที่การ์ด 'บิลล่าสุด' ด้านล่าง" + warn
+
+
+def book_banner(c, me, t_type, t_id, dealer_url):
+    """ป้ายบอกหน้าบันทึกโพยปกติว่า 'โพยนี้เข้าสมุดไหน' สำหรับผู้ใช้ที่เป็นเจ้ามือรายย่อย (บัญชีเดียวสองบทบาท) — ผู้ใช้ทั่วไปไม่เห็น"""
+    if not me or not is_dealer(c, me["id"]):
+        return ""
+    link = f'<a class="btn btn-sm btn-outline-light ms-2" href="{html_escape(dealer_url)}">🎯 ไปคีย์/ดูสมุดเจ้ามือ</a>'
+    if t_type == "Customer":
+        c.execute("SELECT 1 FROM Customers WHERE id=%s AND owner_username=%s", (t_id, me["username"]))
+        if c.fetchone():
+            return ('<div class="alert alert-success fw-bold py-2 mb-2">🎯 โพยนี้เข้า <u>สมุดเจ้ามือรายย่อย</u> ของคุณ — นับในยอดรับ/ตัดส่งเจ้า' + link.replace("btn-outline-light", "btn-success") + '</div>')
+    return ('<div class="alert alert-secondary fw-bold py-2 mb-2">📒 โพยนี้เป็นการขายตามระบบปกติ (สายงาน/ผู้ซื้อรายนี้) — <u>ไม่เข้า</u>สมุดเจ้ามือรายย่อย'
+            + link.replace("btn-outline-light", "btn-dark") + '</div>')
 
 
 def dealer_customers(c, dealer):
-    c.execute("SELECT id, name FROM Customers WHERE owner_username=%s ORDER BY name LIMIT 500", (dealer["username"],))
+    c.execute("SELECT id, name FROM Customers WHERE owner_username=%s AND name<>%s ORDER BY name LIMIT 500", (dealer["username"], DEALER_DEFAULT_CUSTOMER))
     return [{"id": r[0], "name": r[1]} for r in c.fetchall()]
 
 

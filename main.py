@@ -676,6 +676,7 @@ BUY_CONTENT = r"""<style>
     <div class="col-lg-8">
         <div class="mb-2 text-end"><a class="btn btn-outline-danger btn-sm fw-bold" href="/cancel-bills?user={{ username }}&draw={{ draw_date|urlencode }}">🗑️ ยกเลิกบิล</a></div>
         <div class="card shadow p-4 mb-3">
+            {{ book_banner|safe }}
             <form id="custForm" method="GET" action="/buy">
                 <input type="hidden" name="user" value="{{ username }}">
                 <input type="hidden" name="draw" value="{{ draw_date }}">
@@ -1688,7 +1689,9 @@ def buy_page(user: str, draw: str, selected: str = None, msg: str = None):
         b_closed, b_3d, b_2d = get_blocked_display_data(draw_clean, lotto_name_for_bill)
         close_t = get_current_campaign_close_time(draw_clean, lotto_name_for_bill)
         curr_time = get_thai_time().strftime("%d/%m/%Y %H:%M")
-        content = Template(BUY_CONTENT).render(username=user, draw_date=draw, draw_date_clean=draw_clean, customers=all_targets, selected_target_raw=selected, drafts=drafts, draft_totals={"sum_amt": sum_amt, "sum_disc": sum_disc, "sum_net": sum_net}, block_closed=b_closed, block_3d=b_3d, block_2d=b_2d, recent_transactions=recent_transactions, lotto_name_for_bill=lotto_name_for_bill, customer_name_for_bill=customer_name_for_bill, preview_bill_no=preview_bill_no, preview_time=curr_time, draft_rows=draft_rows, dtot=dtot, credit=credit)
+        _sel = parse_selected(selected)
+        book_banner = common.book_banner(c, me_row, _sel[2], int(_sel[0]), f"/dealer?user={user}&draw={draw}") if _sel else ""
+        content = Template(BUY_CONTENT).render(username=user, draw_date=draw, draw_date_clean=draw_clean, customers=all_targets, selected_target_raw=selected, drafts=drafts, draft_totals={"sum_amt": sum_amt, "sum_disc": sum_disc, "sum_net": sum_net}, block_closed=b_closed, block_3d=b_3d, block_2d=b_2d, recent_transactions=recent_transactions, lotto_name_for_bill=lotto_name_for_bill, customer_name_for_bill=customer_name_for_bill, preview_bill_no=preview_bill_no, preview_time=curr_time, draft_rows=draft_rows, dtot=dtot, credit=credit, book_banner=book_banner)
         return Template(LAYOUT).render(username=user, role=role, draw_date=draw, content=content, msg=msg, current_close_time=close_t)
     except Exception as e: return route_error(e)
 
