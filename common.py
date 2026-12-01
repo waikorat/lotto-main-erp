@@ -1625,7 +1625,7 @@ _CANCEL_HTML = """
     <thead class="table-dark" style="position:sticky;top:0"><tr><th>เวลา</th><th>เลขที่บิล</th><th>ผู้บันทึก</th><th>ผู้ซื้อ</th><th>รายการ</th><th>ยอดซื้อ</th><th>สุทธิ</th><th>จัดการ</th></tr></thead>
     <tbody>
     {% for b in bills %}
-      <tr><td><small>{{ b.time }}</small></td><td><details><summary><code>{{ b.bill_no }}</code></summary><div class="small text-start" style="min-width:220px">{% for x in b.items %}{{ x[0] }} · {{ x[1] }} · {{ "{:,.0f}".format(x[2]) }}<br>{% endfor %}</div></details></td><td>{{ b.user }}</td><td><b>{{ b.buyer }}</b></td>
+      <tr><td><small>{{ b.time }}</small></td><td><details><summary><code>{{ b.bill_no }}</code></summary><div class="small text-start" style="min-width:220px">{% for x in b.lines %}{{ x[0] }} · {{ x[1] }} · {{ "{:,.0f}".format(x[2]) }}<br>{% endfor %}</div></details></td><td>{{ b.user }}</td><td><b>{{ b.buyer }}</b></td>
       <td>{{ b.n }}</td><td class="text-end">{{ "{:,.2f}".format(b.amount) }}</td><td class="text-end">{{ "{:,.2f}".format(b.net) }}</td>
       <td>{% if b.can %}
         <form method="POST" action="{{ action }}" class="d-flex gap-1 justify-content-center" onsubmit="return confirm('ยืนยันยกเลิกบิล {{ b.bill_no }} ? การยกเลิกจะนำรายการทั้งบิลออกจากยอดขาย');">
@@ -1663,7 +1663,7 @@ def render_cancel_bills(c, me, camp, action, hidden, log_url="#"):
     for r in rows:
         ok, why = bill_cancel_state(c, me, camp, r[2])
         bills.append({"bill_no": r[0], "time": r[1], "user": r[2], "buyer": r[3], "n": r[5],
-                      "amount": float(r[6]), "net": float(r[7]), "can": ok, "why": why, "items": items.get(r[0], [])})
+                      "amount": float(r[6]), "net": float(r[7]), "can": ok, "why": why, "lines": items.get(r[0], [])})
     if bills and not any(b["can"] for b in bills):
         blocked_reason = bills[0]["why"]
     w, a = "", [camp["draw_date"], camp["lotto_name"]]
