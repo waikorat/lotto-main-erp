@@ -674,7 +674,7 @@ BUY_CONTENT = r"""<style>
 </style>
 <div class="row">
     <div class="col-lg-8">
-        <div class="mb-2 text-end"><a class="btn btn-outline-danger btn-sm fw-bold" href="/cancel-bills?user={{ username }}&draw={{ draw_date|urlencode }}">🗑️ ยกเลิกบิล</a></div>
+        <div class="mb-2 text-end"><a class="btn btn-outline-danger btn-sm fw-bold" href="/cancel-bills?user={{ username }}&draw={{ draw_date|urlencode }}">🗑️ ยกเลิกบิล</a> <a class="btn btn-outline-secondary btn-sm" href="/action-log?user={{ username }}&draw={{ draw_date|urlencode }}">📋 รายงานการกระทำ</a></div>
         <div class="card shadow p-4 mb-3">
             {{ book_banner|safe }}
             <form id="custForm" method="GET" action="/buy">
@@ -1979,6 +1979,7 @@ def confirm_bill(request: Request, user: str = Form(...), draw: str = Form(...),
         c.executemany("INSERT INTO Transactions (draw_date, timestamp, username, customer_id, customer_name, customer_type, "
                       "bill_no, num, type, amount, status, discount, net, payout_rate, lotto_name) "
                       "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", tx_rows)
+        common.log_action(c, user, "bill_create", bill_no, f"{c_name} · {lotto_name} งวด {draw_clean} · {len(tx_rows)} รายการ · ยอด {total_amt:,.2f}", total_net)
         c.execute("DELETE FROM TempDraft WHERE id = ANY(%s)", ([d[0] for d in drafts],))
         conn.commit()
     except Exception as e:
@@ -2586,9 +2587,43 @@ def cancel_bills_page(user: str, draw: str, msg: str = None, error: str = None):
             camp = common._camp_of_tx(c, dc or draw, ln)
             if not camp:
                 return RedirectResponse(url="/campaigns?" + urlencode({"user": user, "error": "ไม่พบงวดหวยนี้"}), status_code=303)
-            inner = common.render_cancel_bills(c, me, camp, "/cancel-bill", {"user": user, "draw": draw})
+            inner = common.render_cancel_bills(c, me, camp, "/cancel-bill", {"user": user, "draw": draw}, log_url="/action-log?" + urlencode({"user": user, "draw": draw}))
         back = Template("<div class='mb-2'><a class='btn btn-primary btn-sm fw-bold' href='/buy?user={{ u|urlencode }}&draw={{ d|urlencode }}'>⬅️ กลับหน้าบันทึกโพย</a></div>{{ inner|safe }}").render(u=user, d=draw, inner=inner)
         return Template(LAYOUT).render(username=user, role=me["role"], draw_date=draw, content=back, msg=msg, error=error, current_close_time=None)
+    except Exception as e: return route_error(e)
+
+
+def _log_flt(request):
+    p = request.query_params
+    return {"d1": p.get("d1", ""), "d2": p.get("d2", ""), "user": p.get("user_f", ""), "action": p.get("action", ""), "q": p.get("q", "")}
+
+
+@app.get("/action-log", response_class=HTMLResponse)
+def action_log_page(request: Request, user: str, draw: str = "รายงานการกระทำ"):
+    try:
+        with common.db() as conn:
+            c = conn.cursor()
+            me = common.get_user(c, user)
+            if not me:
+                return RedirectResponse(url="/login", status_code=303)
+            base = urlencode({"user": user, "draw": draw})
+            inner = common.render_action_log(c, me, "/action-log", {"user": user, "draw": draw}, _log_flt(request),
+                                             "/action-log/export?" + base, "/buy?" + base)
+        return Template(LAYOUT).render(username=user, role=me["role"], draw_date=draw, content=inner, msg=None, error=None, current_close_time=None)
+    except Exception as e: return route_error(e)
+
+
+@app.get("/action-log/export")
+def action_log_export(request: Request, user: str):
+    try:
+        with common.db() as conn:
+            c = conn.cursor()
+            me = common.get_user(c, user)
+            if not me:
+                return RedirectResponse(url="/login", status_code=303)
+            data = common.action_log_csv(c, me, _log_flt(request))
+        fn = "action_log_" + common.get_thai_time().strftime("%Y%m%d_%H%M") + ".csv"
+        return Response(content=data, media_type="text/csv; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="{fn}"'})
     except Exception as e: return route_error(e)
 
 

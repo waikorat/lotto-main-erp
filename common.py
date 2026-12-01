@@ -737,7 +737,7 @@ def generate_bill_no(c, lotto_name, draw_date, t_type, t_id):
 
 # ============================================================ ยอดขายเรียลไทม์ (แอดมิน) + เจาะลึกตามสายงาน
 
-BUILD = "2026-12-01.2"      # หมายเลขรุ่นของ common.py (แสดงในหน้ายอดขายสดและ log ตอนสตาร์ต)
+BUILD = "2026-12-01.3"      # หมายเลขรุ่นของ common.py (แสดงในหน้ายอดขายสดและ log ตอนสตาร์ต)
 
 _SALES_COLS = "COALESCE(SUM(amount),0), COALESCE(SUM(discount),0), COALESCE(SUM(net),0), COUNT(DISTINCT bill_no), COUNT(*)"
 
@@ -1013,6 +1013,9 @@ MIGRATIONS = [
     "amount NUMERIC(14,2), scope TEXT, lotto_name TEXT, draw_date TEXT, note TEXT, credit_added NUMERIC(14,2) DEFAULT 0, "
     "by_user TEXT, created_at TEXT, voided BOOLEAN DEFAULT FALSE)",
     "CREATE INDEX IF NOT EXISTS idx_payments_seller ON Payments (seller)",
+    "CREATE TABLE IF NOT EXISTS ActionLog (id SERIAL PRIMARY KEY, at TEXT, username TEXT, role TEXT, action TEXT, target TEXT, amount NUMERIC(14,2), detail TEXT)",
+    "CREATE INDEX IF NOT EXISTS idx_actionlog_at ON ActionLog (at)",
+    "CREATE INDEX IF NOT EXISTS idx_actionlog_user ON ActionLog (username)",
     "ALTER TABLE Payments ADD COLUMN IF NOT EXISTS method TEXT",
     "ALTER TABLE Payments ADD COLUMN IF NOT EXISTS voided_by TEXT",
     "ALTER TABLE Payments ADD COLUMN IF NOT EXISTS voided_at TEXT",
@@ -1477,26 +1480,126 @@ def bill_cancel_state(c, me, camp, bill_user):
 
 def cancel_bill(c, me, bill_no, reason=""):
     """ยกเลิกบิล: ย้ายรายการไปเก็บในตาราง CancelledTransactions แล้วลบออกจาก Transactions
-    (รายงาน/ยอดขายสด/ความเสี่ยง/ผลรางวัล จึงไม่นับบิลนี้อีก)  คืน (ok, ข้อความ)"""
+    (รายงาน/ยอดขายสด/ความเสี่ยง/ผลรางวัล จึงไม่นับบิลนี้อีก) ต้องระบุเหตุผล และบันทึกทุกครั้ง (รวมครั้งที่ถูกปฏิเสธ) ลง ActionLog
+    คืน (ok, ข้อความ)"""
     bill_no = (bill_no or "").strip()
+    reason = (reason or "").strip()
     if not bill_no:
         return False, "ไม่ระบุเลขที่บิล"
-    c.execute("SELECT id, draw_date, lotto_name, username FROM Transactions WHERE bill_no=%s FOR UPDATE", (bill_no,))
+    if len(reason) < 3:
+        return False, "กรุณาระบุเหตุผลการยกเลิกบิล (อย่างน้อย 3 ตัวอักษร)"
+    c.execute("SELECT id, draw_date, lotto_name, username, COALESCE(customer_name,''), COALESCE(amount,0), COALESCE(net,0) FROM Transactions WHERE bill_no=%s FOR UPDATE", (bill_no,))
     rows = c.fetchall()
     if not rows:
         return False, "ไม่พบบิลนี้ (อาจถูกยกเลิกไปแล้ว)"
-    draw_date, lotto_name, owner = rows[0][1], rows[0][2], rows[0][3]
+    draw_date, lotto_name, owner, buyer = rows[0][1], rows[0][2], rows[0][3], rows[0][4]
+    tot_amt = sum(float(r[5]) for r in rows); tot_net = sum(float(r[6]) for r in rows)
+    snap = f"{lotto_name} งวด {draw_date} · ผู้ซื้อ {buyer} · ผู้คีย์ {owner} · {len(rows)} รายการ · ยอด {tot_amt:,.2f} · สุทธิ {tot_net:,.2f}"
     camp = _camp_of_tx(c, draw_date, lotto_name)
     ok, why = bill_cancel_state(c, me, camp, owner)
     if not ok:
+        log_action(c, me, "bill_cancel_denied", bill_no, f"{why} | เหตุผลที่ขอ: {reason} | {snap}", tot_net)
         return False, why
     now = get_thai_time().strftime("%Y-%m-%d %H:%M:%S")
     c.execute(f"INSERT INTO CancelledTransactions (orig_id, {_TX_COPY}, cancelled_by, cancelled_at, reason) "
               f"SELECT id, {_TX_COPY}, %s, %s, %s FROM Transactions WHERE bill_no=%s AND draw_date=%s",
-              (me["username"], now, (reason or "").strip()[:200], bill_no, draw_date))
+              (me["username"], now, reason[:200], bill_no, draw_date))
     c.execute("DELETE FROM Transactions WHERE bill_no=%s AND draw_date=%s", (bill_no, draw_date))
     credit_refund(c, bill_no, me["username"])
+    log_action(c, me, "bill_cancel", bill_no, f"เหตุผล: {reason} | {snap}", tot_net)
     return True, f"ยกเลิกบิล {bill_no} เรียบร้อย ({len(rows)} รายการ)"
+
+
+# ============================================================ บันทึกการกระทำ (ActionLog) + รายงาน
+
+ACTION_LABELS = {
+    "bill_create": "ออกบิล", "bill_cancel": "ยกเลิกบิล", "bill_cancel_denied": "ขอยกเลิกบิล (ถูกปฏิเสธ)", "dealer_forward": "ตัดส่งเจ้ามือใหญ่",
+    "pay_receive": "รับชำระ", "pay_pay": "จ่ายเงิน", "pay_void": "ยกเลิกรายการรับ/จ่าย", "pay_clear": "เคลียร์ยอด",
+}
+
+
+def log_action(c, who, action, target="", detail="", amount=None):
+    """บันทึกการกระทำ (ใช้ธุรกรรมเดียวกับงานหลัก: ถ้างานหลักย้อนกลับ log ก็ย้อนกลับด้วย)  who = dict ผู้ใช้ หรือ username"""
+    try:
+        uname = who["username"] if isinstance(who, dict) else str(who or "")
+        role = who.get("role", "") if isinstance(who, dict) else ""
+        c.execute("INSERT INTO ActionLog (at, username, role, action, target, amount, detail) VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                  (get_thai_time().strftime("%Y-%m-%d %H:%M:%S"), uname, role, action, str(target or "")[:80],
+                   None if amount is None else round(float(amount), 2), str(detail or "")[:1000]))
+    except Exception as e:                      # log พังต้องไม่ทำให้งานหลักล้ม
+        print("log_action error:", e)
+
+
+def action_log_rows(c, me, flt, limit=1000):
+    """แอดมินเห็นทุกคน, ผู้ใช้อื่นเห็นเฉพาะของตัวเอง  flt: d1,d2 (YYYY-MM-DD), user, action, q"""
+    where, args = [], []
+    if me["role"] != "Admin":
+        where.append("LOWER(username)=LOWER(%s)"); args.append(me["username"])
+    elif flt.get("user"):
+        where.append("LOWER(username)=LOWER(%s)"); args.append(flt["user"])
+    if flt.get("action"):
+        where.append("action=%s"); args.append(flt["action"])
+    if flt.get("d1"):
+        where.append("at >= %s"); args.append(flt["d1"] + " 00:00:00")
+    if flt.get("d2"):
+        where.append("at <= %s"); args.append(flt["d2"] + " 23:59:59")
+    if flt.get("q"):
+        where.append("(target ILIKE %s OR detail ILIKE %s)"); args += [f"%{like_escape(flt['q'])}%"] * 2
+    w = (" WHERE " + " AND ".join(where)) if where else ""
+    c.execute(f"SELECT id, at, username, role, action, target, amount, detail FROM ActionLog{w} ORDER BY id DESC LIMIT {int(limit)}", tuple(args))
+    return [dict(id=r[0], at=r[1], user=r[2], role=r[3], action=r[4], label=ACTION_LABELS.get(r[4], r[4]), target=r[5] or "",
+                 amount=(None if r[6] is None else float(r[6])), detail=r[7] or "") for r in c.fetchall()]
+
+
+def action_log_csv(c, me, flt):
+    s = io.StringIO()
+    w = csv.writer(s)
+    w.writerow(["เลขที่", "เวลา", "ผู้ใช้", "สิทธิ์", "การกระทำ", "อ้างอิง", "จำนวนเงิน", "รายละเอียด"])
+    for r in action_log_rows(c, me, flt, 20000):
+        w.writerow([r["id"], r["at"], r["user"], r["role"], r["label"], r["target"], "" if r["amount"] is None else r["amount"], r["detail"]])
+    return ("\ufeff" + s.getvalue()).encode("utf-8")
+
+
+_LOG_HTML = """
+<div class="container-fluid my-3" style="max-width:1250px">
+  <div class="d-flex flex-wrap justify-content-between align-items-center mb-2">
+    <h3 class="fw-bold text-primary mb-0">📋 รายงานบันทึกการกระทำ</h3>
+    <div class="d-flex gap-2"><a class="btn btn-sm btn-outline-secondary" href="{{ export_url }}">⬇️ ส่งออก CSV</a>
+      <a class="btn btn-sm btn-outline-danger" href="{{ cancel_url }}">🗑️ ไปหน้ายกเลิกบิล</a></div>
+  </div>
+  <div class="small text-muted mb-2">{{ 'แสดงการกระทำของทุกผู้ใช้ (แอดมิน)' if is_admin else 'แสดงเฉพาะการกระทำของคุณ' }} · บันทึกอัตโนมัติ: ออกบิล, ยกเลิกบิล (รวมที่ถูกปฏิเสธ), รับ/จ่าย/เคลียร์ยอด, ยกเลิกรายการรับ/จ่าย, ตัดส่งเจ้ามือ · ลบ/แก้ไขไม่ได้</div>
+  <form method="GET" action="{{ page }}" class="card card-body shadow-sm mb-3"><div class="row g-2 align-items-end">
+    {% for k, v in hidden.items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+    <div class="col-md-2"><label class="form-label small mb-0">ตั้งแต่วันที่</label><input type="date" name="d1" value="{{ flt.d1 }}" class="form-control form-control-sm"></div>
+    <div class="col-md-2"><label class="form-label small mb-0">ถึงวันที่</label><input type="date" name="d2" value="{{ flt.d2 }}" class="form-control form-control-sm"></div>
+    {% if is_admin %}<div class="col-md-2"><label class="form-label small mb-0">ผู้ใช้</label><input name="user_f" value="{{ flt.user }}" class="form-control form-control-sm"></div>{% endif %}
+    <div class="col-md-2"><label class="form-label small mb-0">การกระทำ</label><select name="action" class="form-select form-select-sm"><option value="">ทั้งหมด</option>
+      {% for k, v in labels.items() %}<option value="{{ k }}" {{ 'selected' if flt.action == k }}>{{ v }}</option>{% endfor %}</select></div>
+    <div class="col-md-3"><label class="form-label small mb-0">ค้นหา (เลขบิล/รายละเอียด)</label><input name="q" value="{{ flt.q }}" class="form-control form-control-sm"></div>
+    <div class="col-md-1 d-grid"><button class="btn btn-primary btn-sm">กรอง</button></div></div></form>
+  <div class="row text-center g-2 mb-2">
+    {% for lab, n, amt in summary %}<div class="col-6 col-md"><div class="border rounded p-2 bg-white small">{{ lab }}<br><b class="fs-5">{{ n }}</b> รายการ{% if amt is not none %}<br><span class="text-muted">{{ "{:,.2f}".format(amt) }} บาท</span>{% endif %}</div></div>{% endfor %}
+  </div>
+  <div class="table-responsive"><table class="table table-sm table-bordered align-middle bg-white">
+    <thead class="table-dark"><tr><th>#</th><th>เวลา</th><th>ผู้ใช้</th><th>การกระทำ</th><th>อ้างอิง</th><th class="text-end">จำนวนเงิน</th><th>รายละเอียด</th></tr></thead>
+    <tbody>{% for r in rows %}<tr class="{{ 'table-danger' if r.action in ('bill_cancel', 'bill_cancel_denied', 'pay_void') }}"><td>{{ r.id }}</td><td class="text-nowrap">{{ r.at }}</td><td>{{ r.user }}</td>
+      <td><span class="badge bg-secondary">{{ r.label }}</span></td><td><code>{{ r.target }}</code></td><td class="text-end">{{ "{:,.2f}".format(r.amount) if r.amount is not none else '-' }}</td><td class="small">{{ r.detail }}</td></tr>
+    {% else %}<tr><td colspan="7" class="text-muted text-center py-3">ไม่พบรายการ</td></tr>{% endfor %}</tbody></table></div>
+  <div class="small text-muted">แสดงล่าสุดไม่เกิน {{ rows|length }} รายการ (CSV ส่งออกได้สูงสุด 20,000)</div>
+</div>
+"""
+
+
+def render_action_log(c, me, page, hidden, flt, export_url, cancel_url):
+    flt = {k: str((flt or {}).get(k, "") or "") for k in ("d1", "d2", "user", "action", "q")}
+    rows = action_log_rows(c, me, flt)
+    summ = {}
+    for r in rows:
+        n, a = summ.get(r["action"], (0, 0.0))
+        summ[r["action"]] = (n + 1, a + (r["amount"] or 0))
+    summary = [(ACTION_LABELS.get(k, k), v[0], v[1] if k.startswith(("bill", "pay")) else None) for k, v in summ.items()]
+    return _Jinja(_LOG_HTML, autoescape=True).render(rows=rows, flt=flt, labels=ACTION_LABELS, summary=summary, is_admin=me["role"] == "Admin",
+                                                    page=page, hidden=hidden, export_url=export_url, cancel_url=cancel_url)
 
 
 def list_bills(c, me, camp_id, limit=200):
@@ -1513,6 +1616,7 @@ def list_bills(c, me, camp_id, limit=200):
 _CANCEL_HTML = """
 <div class="card shadow p-3">
   <h3 class="text-danger fw-bold mb-1">🗑️ ยกเลิกบิล</h3>
+  <div class="mb-2"><a class="btn btn-sm btn-outline-primary" href="{{ log_url }}">📋 รายงานบันทึกการกระทำ</a></div>
   <div class="text-muted mb-2">{{ camp_label }} · {{ 'แอดมินยกเลิกได้ทุกบิลจนกว่าจะออกผล' if is_admin else 'ยกเลิกได้เฉพาะบิลที่คุณคีย์เอง ขณะที่งวดยังเปิดรับ' }}</div>
   {% if blocked_reason %}<div class="alert alert-warning py-2">{{ blocked_reason }}</div>{% endif %}
   <input type="text" id="cb-q" class="form-control form-control-sm mb-2" placeholder="🔍 ค้นหาเลขที่บิล / ชื่อผู้ซื้อ" style="max-width:320px">
@@ -1521,19 +1625,24 @@ _CANCEL_HTML = """
     <thead class="table-dark" style="position:sticky;top:0"><tr><th>เวลา</th><th>เลขที่บิล</th><th>ผู้บันทึก</th><th>ผู้ซื้อ</th><th>รายการ</th><th>ยอดซื้อ</th><th>สุทธิ</th><th>จัดการ</th></tr></thead>
     <tbody>
     {% for b in bills %}
-      <tr><td><small>{{ b.time }}</small></td><td><code>{{ b.bill_no }}</code></td><td>{{ b.user }}</td><td><b>{{ b.buyer }}</b></td>
+      <tr><td><small>{{ b.time }}</small></td><td><details><summary><code>{{ b.bill_no }}</code></summary><div class="small text-start" style="min-width:220px">{% for x in b.items %}{{ x[0] }} · {{ x[1] }} · {{ "{:,.0f}".format(x[2]) }}<br>{% endfor %}</div></details></td><td>{{ b.user }}</td><td><b>{{ b.buyer }}</b></td>
       <td>{{ b.n }}</td><td class="text-end">{{ "{:,.2f}".format(b.amount) }}</td><td class="text-end">{{ "{:,.2f}".format(b.net) }}</td>
       <td>{% if b.can %}
         <form method="POST" action="{{ action }}" class="d-flex gap-1 justify-content-center" onsubmit="return confirm('ยืนยันยกเลิกบิล {{ b.bill_no }} ? การยกเลิกจะนำรายการทั้งบิลออกจากยอดขาย');">
           {% for k, v in hidden.items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
           <input type="hidden" name="bill_no" value="{{ b.bill_no }}">
-          <input type="text" name="reason" class="form-control form-control-sm" placeholder="เหตุผล (ไม่บังคับ)" style="width:150px" maxlength="200">
+          <input type="text" name="reason" class="form-control form-control-sm" placeholder="เหตุผล (จำเป็น)" style="width:170px" minlength="3" maxlength="200" required>
           <button class="btn btn-danger btn-sm fw-bold" type="submit">ยกเลิกบิล</button>
         </form>
       {% else %}<small class="text-muted">{{ b.why }}</small>{% endif %}</td></tr>
     {% else %}<tr><td colspan="8" class="text-muted py-3">ยังไม่มีบิลในงวดนี้</td></tr>{% endfor %}
     </tbody>
   </table></div>
+  <h5 class="fw-bold mt-4">🧾 บิลที่ยกเลิกแล้วในงวดนี้ ({{ cancelled|length }})</h5>
+  <div class="table-responsive"><table class="table table-sm table-bordered text-center align-middle">
+    <thead class="table-light"><tr><th>เลขที่บิล</th><th>ผู้ซื้อ</th><th>รายการ</th><th>ยอดซื้อ</th><th>สุทธิ</th><th>ยกเลิกโดย</th><th>เวลา</th><th>เหตุผล</th></tr></thead>
+    <tbody>{% for x in cancelled %}<tr><td><code>{{ x.bill_no }}</code></td><td>{{ x.buyer }}</td><td>{{ x.n }}</td><td class="text-end">{{ "{:,.2f}".format(x.amount) }}</td><td class="text-end">{{ "{:,.2f}".format(x.net) }}</td><td>{{ x.by }}</td><td><small>{{ x.at }}</small></td><td class="text-start small">{{ x.reason }}</td></tr>
+    {% else %}<tr><td colspan="8" class="text-muted">ยังไม่มีบิลที่ถูกยกเลิก</td></tr>{% endfor %}</tbody></table></div>
 </div>
 <script>
 document.getElementById('cb-q').oninput=function(){var q=this.value.toLowerCase();
@@ -1542,15 +1651,28 @@ document.getElementById('cb-q').oninput=function(){var q=this.value.toLowerCase(
 """
 
 
-def render_cancel_bills(c, me, camp, action, hidden):
+def render_cancel_bills(c, me, camp, action, hidden, log_url="#"):
     bills, blocked_reason = [], ""
-    for r in list_bills(c, me, camp["id"]):
+    rows = list_bills(c, me, camp["id"])
+    items = {}
+    if rows:
+        c.execute("SELECT bill_no, num, type, COALESCE(amount,0) FROM Transactions WHERE draw_date=%s AND bill_no = ANY(%s) ORDER BY id LIMIT 6000",
+                  (camp["draw_date"], [r[0] for r in rows]))
+        for bn, n, t, a in c.fetchall():
+            items.setdefault(bn, []).append((n, t, float(a)))
+    for r in rows:
         ok, why = bill_cancel_state(c, me, camp, r[2])
         bills.append({"bill_no": r[0], "time": r[1], "user": r[2], "buyer": r[3], "n": r[5],
-                      "amount": float(r[6]), "net": float(r[7]), "can": ok, "why": why})
+                      "amount": float(r[6]), "net": float(r[7]), "can": ok, "why": why, "items": items.get(r[0], [])})
     if bills and not any(b["can"] for b in bills):
         blocked_reason = bills[0]["why"]
-    return _Jinja(_CANCEL_HTML, autoescape=True).render(bills=bills, action=action, hidden=hidden, is_admin=me["role"] == "Admin",
+    w, a = "", [camp["draw_date"], camp["lotto_name"]]
+    if me["role"] != "Admin":
+        w = " AND LOWER(username)=LOWER(%s)"; a.append(me["username"])
+    c.execute("SELECT bill_no, MAX(customer_name), COUNT(*), COALESCE(SUM(amount),0), COALESCE(SUM(net),0), MAX(cancelled_by), MAX(cancelled_at), MAX(COALESCE(reason,'')) "
+              f"FROM CancelledTransactions WHERE draw_date=%s AND lotto_name=%s{w} GROUP BY bill_no ORDER BY MAX(cancelled_at) DESC LIMIT 200", tuple(a))
+    cancelled = [dict(bill_no=r[0], buyer=r[1], n=r[2], amount=float(r[3]), net=float(r[4]), by=r[5], at=r[6], reason=r[7]) for r in c.fetchall()]
+    return _Jinja(_CANCEL_HTML, autoescape=True).render(bills=bills, action=action, hidden=hidden, is_admin=me["role"] == "Admin", cancelled=cancelled, log_url=log_url,
                                                         camp_label=f"{camp['lotto_name']} งวด {camp['draw_date']}", blocked_reason=blocked_reason)
 
 
@@ -2628,6 +2750,7 @@ def account_pay(c, me, form):
     name = get_target_name(c, kind, bid) or f"{kind} #{bid}"
     pid, credit_add = _pay_insert(c, me, kind, bid, direction, amount, scope, lotto, draw, form.get("note", ""), form.get("method", ""), bool(form.get("add_credit")))
     what = "รับชำระจาก" if direction == "receive" else "จ่ายเงินให้"
+    log_action(c, me, "pay_" + direction, f"#{pid}", f"{what} {name} · ขอบเขต {scope} {lotto} {draw} · {_PAY_METHODS.get(form.get('method', ''), '-')} · {str(form.get('note', ''))[:80]}", amount)
     msg = f"บันทึก{what} {name} {amount:,.2f} บาทแล้ว (เลขที่รายการ #{pid})"
     if credit_add:
         msg += f" · เพิ่มเครดิตคืนให้ {credit_add:,.2f}"
@@ -2681,7 +2804,8 @@ def account_clear(c, me, form):
             if abs(due) < 0.01:
                 continue
             direction = "receive" if due > 0 else "pay"
-            _pay_insert(c, me, kind, int(bid), direction, abs(due), "draw", d["lotto"], d["draw"], batch, form.get("method", ""), bool(form.get("add_credit")))
+            pid, _cr = _pay_insert(c, me, kind, int(bid), direction, abs(due), "draw", d["lotto"], d["draw"], batch, form.get("method", ""), bool(form.get("add_credit")))
+            log_action(c, me, "pay_clear", f"#{pid}", f"{'รับ' if direction == 'receive' else 'จ่าย'} {r['name']} · {d['lotto']} {d['draw']} · {batch}", abs(due))
             if direction == "receive":
                 n_recv += 1; s_recv += abs(due)
             else:
@@ -2708,6 +2832,7 @@ def account_void(c, me, pay_id, reason=""):
               (me["username"], get_thai_time().strftime("%Y-%m-%d %H:%M:%S"), str(reason or "")[:200], pay_id))
     if float(r[3] or 0) > 0:
         _ledger(c, r[1], r[2], -float(r[3]), "adjust", None, f"ยกเลิกรับชำระ #{pay_id}", me["username"])
+    log_action(c, me, "pay_void", f"#{pay_id}", f"ยกเลิกรายการรับ/จ่าย · เหตุผล: {str(reason or '-')[:100]}")
     return True, f"ยกเลิกรายการ #{pay_id} แล้ว" + (" (หักเครดิตที่เพิ่มไว้คืน)" if float(r[3] or 0) > 0 else "")
 
 
@@ -3700,6 +3825,7 @@ def dealer_forward(c, me, form):
     c.execute("INSERT INTO DealerForwards (dealer, bill_no, lotto_name, draw_date, total_amount, total_net, by_user, created_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
               (me["username"], bill_no, camp["lotto_name"], camp["draw_date"], round(sum(r[4] for r in rows), 2), round(total_net, 2), me["username"],
                get_thai_time().strftime("%Y-%m-%d %H:%M:%S")))
+    log_action(c, me, "dealer_forward", bill_no, f"ตัดส่ง {seller['username']} · {camp['lotto_name']} งวด {camp['draw_date']} · {len(rows)} รายการ", total_net)
     msg = f"ตัดส่งเจ้าแล้ว: บิล {bill_no} ยอด {sum(r[4] for r in rows):,.2f} (สุทธิ {total_net:,.2f}) ส่งให้ {seller['username']} · {len(rows)} รายการ"
     if rejected:
         msg += " · เลขปิดรับไม่ได้ส่ง: " + ", ".join(sorted(set(rejected)))[:100]
@@ -4527,6 +4653,7 @@ def dealer_keyin(c, me, form):
     c.executemany("INSERT INTO Transactions (draw_date, timestamp, username, customer_id, customer_name, customer_type, bill_no, num, type, amount, status, discount, net, payout_rate, lotto_name) "
                   "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                   [(camp["draw_date"], ts, me["username"], cust[0], cust[1], "Customer", bill_no, r[3], r[5], r[4], r[9], r[7], r[8], r[6], camp["lotto_name"]) for r in rows])
+    log_action(c, me, "bill_create", bill_no, f"คีย์ด่วนเจ้ามือ · {cust[1]} · {camp['lotto_name']} งวด {camp['draw_date']} · {len(rows)} รายการ", total_net)
     return True, f"บันทึกเข้าสมุดเจ้ามือแล้ว — บิล {bill_no} ({cust[1]}) {len(rows)} รายการ ยอดสุทธิ {total_net:,.2f} บาท · ดูบิลได้ที่การ์ด 'บิลล่าสุด' ด้านล่าง" + warn
 
 
